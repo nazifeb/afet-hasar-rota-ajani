@@ -45,28 +45,52 @@ def _load_module(module_name: str, file_name: str) -> ModuleType:
     return module
 
 
-def create_demo_buildings_df(seed: int = 42, n_buildings: int = 45) -> pd.DataFrame:
-    """`--demo` modu için gerçekçi bir deprem sahnesi bina metaverisi ve olasılıkları üretir."""
+def create_demo_buildings_df(seed: int = 42, n_buildings: int = 120) -> pd.DataFrame:
+    """`--demo` modu için gerçekçi çok duraklı deprem sahneleri ve hasar olasılıkları üretir.
+
+    - Palu sahnesi: Yüksek hasar yoğunluklu CRITICAL bölge (~10+ yüksek riskli hedef).
+    - Meksika sahnesi: Varsayılan P>=0.70 eşiğinde MEDIUM (~%2.2 yoğunluk, 3-4 hedef),
+      eşik düşürüldüğünde (ör. P>=0.50) sınırda hasarlı binaların devreye girerek
+      rotayı genişlettiği gerçekçi senaryo.
+    """
     rng = np.random.default_rng(seed)
     records: List[Dict] = []
 
+    # (scene_id, disaster_name, count, high_risk_count, borderline_count)
+    n_palu = max(30, int(n_buildings * 0.35))
+    n_mexico = max(60, n_buildings - n_palu)
     scenes = [
-        ("palu_earthquake_0001_post_disaster", "palu-tsunami", 0.35),
-        ("mexico_earthquake_0012_post_disaster", "mexico-earthquake", 0.02),
+        ("palu_earthquake_0001_post_disaster", "palu-tsunami", n_palu, 10, 5),
+        ("mexico_earthquake_0012_post_disaster", "mexico-earthquake", n_mexico, 3, 6),
     ]
 
-    idx = 0
-    for scene_id, disaster_name, damage_rate in scenes:
-        count = n_buildings // len(scenes) + (1 if idx == 0 and n_buildings % 2 else 0)
-        for j in range(count):
-            idx += 1
-            is_damaged = rng.random() < damage_rate
-            width_px = int(rng.integers(52, 130))
-            height_px = int(rng.integers(52, 130))
-            area_px = round(float(width_px * height_px * rng.uniform(0.75, 0.98)), 2)
-            damage_prob = (
-                float(rng.uniform(0.72, 0.99)) if is_damaged else float(rng.uniform(0.02, 0.45))
-            )
+    for scene_id, disaster_name, count, n_high, n_border in scenes:
+        tiers = (
+            ["high"] * min(n_high, count)
+            + ["borderline"] * min(n_border, max(0, count - n_high))
+            + ["low"] * max(0, count - n_high - n_border)
+        )
+        rng.shuffle(tiers)
+
+        for j, tier in enumerate(tiers):
+            if tier == "high":
+                is_damaged = True
+                damage_prob = float(rng.uniform(0.74, 0.98))
+                # Meksika'da 3 binanın alan oranı ~%2.2 (MEDIUM) olacak şekilde makul bina boyutu
+                w_lo, w_hi = (52, 82) if "mexico" in scene_id else (60, 128)
+            elif tier == "borderline":
+                is_damaged = False
+                damage_prob = float(rng.uniform(0.50, 0.69))
+                w_lo, w_hi = (55, 110)
+            else:
+                is_damaged = False
+                damage_prob = float(rng.uniform(0.03, 0.42))
+                w_lo, w_hi = (65, 125) if "mexico" in scene_id else (52, 115)
+
+            width_px = int(rng.integers(w_lo, w_hi))
+            height_px = int(rng.integers(w_lo, w_hi))
+            area_px = round(float(width_px * height_px * rng.uniform(0.78, 0.96)), 2)
+
             records.append(
                 {
                     "building_id": f"{scene_id}_b{j + 1:03d}",

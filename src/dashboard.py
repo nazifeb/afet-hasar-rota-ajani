@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = PROJECT_ROOT / "src"
@@ -21,6 +22,14 @@ DATA_DIR = PROJECT_ROOT / "data"
 PROCESSED_DIR = DATA_DIR / "processed"
 CROPPED_DIR = PROCESSED_DIR / "cropped"
 OUTPUTS_DIR = DATA_DIR / "outputs"
+
+# Bilinen deprem bölgeleri için gerçek coğrafi merkez koordinatları (enlem, boylam)
+# xBD piksel koordinatları (0..1024) gerçek saha ölçeğine (~1.2 km x 1.2 km) projekte edilir.
+DISASTER_GEO_CENTERS: Dict[str, Tuple[float, float, str]] = {
+    "palu": (-0.8917, 119.8707, "Palu Deprem Bölgesi (Endonezya)"),
+    "mexico": (19.3910, -99.1636, "Meksika Deprem Bölgesi (CDMX)"),
+    "default": (37.5753, 36.9228, "Afet Müdahale Bölgesi"),
+}
 
 
 def _load_module(module_name: str, file_name: str) -> ModuleType:
@@ -34,11 +43,21 @@ def _load_module(module_name: str, file_name: str) -> ModuleType:
 
 
 @st.cache_resource
-def load_pipeline_modules() -> Tuple[ModuleType, ModuleType, ModuleType]:
+def load_pipeline_modules(mtimes: Tuple[float, float, float]) -> Tuple[ModuleType, ModuleType, ModuleType]:
+    _ = mtimes
     mod_prioritize = _load_module("prioritize_dash", "03_prioritize.py")
     mod_route = _load_module("route_dash", "04_route_planner.py")
     mod_app = _load_module("app_dash", "app_pipeline.py")
     return mod_prioritize, mod_route, mod_app
+
+
+def get_pipeline_modules() -> Tuple[ModuleType, ModuleType, ModuleType]:
+    mtimes = (
+        (SRC_DIR / "03_prioritize.py").stat().st_mtime,
+        (SRC_DIR / "04_route_planner.py").stat().st_mtime,
+        (SRC_DIR / "app_pipeline.py").stat().st_mtime,
+    )
+    return load_pipeline_modules(mtimes)
 
 
 def read_json_if_exists(path: Path) -> Optional[object]:
@@ -86,40 +105,659 @@ def load_source_dataframe(
                 df["damage_prob"] = df["label"].astype(float)
             return df, str(meta_path.relative_to(PROJECT_ROOT))
 
-    # Fallback: Demo verisi
     return mod_app.create_demo_buildings_df(seed=demo_seed), "Sentetik Demo Verisi (Fallback)"
 
 
-def priority_badge_html(priority_code: str) -> str:
-    colors = {
-        "CRITICAL": ("#b71c1c", "#ffebee"),
-        "MEDIUM": ("#e65100", "#fff3e0"),
-        "LOW": ("#1b5e20", "#e8f5e9"),
+def get_geo_center(region_name: str) -> Tuple[float, float, str]:
+    """Bölge/afet adına göre gerçek harita merkezini (lat, lon, başlık) döndürür."""
+    lower = str(region_name).lower()
+    if "palu" in lower:
+        return DISASTER_GEO_CENTERS["palu"]
+    if "mexico" in lower:
+        return DISASTER_GEO_CENTERS["mexico"]
+    return DISASTER_GEO_CENTERS["default"]
+
+
+def pixel_to_latlon(
+    x: float,
+    y: float,
+    center_lat: float,
+    center_lon: float,
+    span_deg: float = 0.012,
+    scene_size: float = 1024.0,
+) -> Tuple[float, float]:
+    """xBD piksel koordinatlarını (0..1024) gerçek uydu haritası (lat, lon) koordinatlarına eşler."""
+    norm_x = (float(x) / scene_size) - 0.5
+    norm_y = (float(y) / scene_size) - 0.5
+    # Görüntüde Y aşağı doğru artar, enlem kuzeye (yukarı) doğru artar
+    lat = center_lat - norm_y * span_deg
+    lon = center_lon + norm_x * span_deg
+    return round(lat, 6), round(lon, 6)
+
+
+def priority_tr_badge(priority_code: str) -> Tuple[str, str, str]:
+    """Öncelik kodu için (Türkçe etiket, metin rengi, arka plan rengi) döndürür."""
+    mapping = {
+        "CRITICAL": ("KRİTİK • ACİL MÜDAHALE", "#ff4b4b", "rgba(255, 75, 75, 0.16)"),
+        "MEDIUM": ("ORTA ÖNCELİK • AZ HASARLI", "#ffa726", "rgba(255, 167, 38, 0.16)"),
+        "LOW": ("DÜŞÜK ÖNCELİK • GÜVENLİ", "#66bb6a", "rgba(102, 187, 106, 0.16)"),
     }
-    fg, bg = colors.get(priority_code, ("#37474f", "#eceff1"))
-    return (
-        f"<span style='background:{bg};color:{fg};padding:4px 10px;"
-        f"border-radius:12px;font-weight:700;font-size:0.85rem;'>{priority_code}</span>"
+    return mapping.get(priority_code, ("BELİRSİZ", "#90a4ae", "rgba(144, 164, 174, 0.16)"))
+
+
+def _leaflet_base_css(height_px: int = 490) -> str:
+    return f"""
+  html, body {{
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #0e1117;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }}
+  #map {{
+    width: 100%;
+    height: {height_px}px;
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1px solid rgba(255,255,255,0.12);
+  }}
+  .stop-badge {{
+    background: linear-gradient(135deg, #ff3b30, #c62828);
+    color: #ffffff;
+    border: 2px solid #ffffff;
+    border-radius: 50%;
+    width: 24px;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 800;
+    font-size: 11.5px;
+    box-shadow: 0 2px 8px rgba(255, 59, 48, 0.72);
+  }}
+  .stop-badge-medium {{
+    background: linear-gradient(135deg, #ff9800, #e65100);
+    color: #ffffff;
+    border: 1.8px solid #ffffff;
+    border-radius: 50%;
+    width: 21px;
+    height: 21px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 10.5px;
+    box-shadow: 0 2px 7px rgba(255, 152, 0, 0.70);
+  }}
+  .stop-badge-low {{
+    background: linear-gradient(135deg, #22c55e, #15803d);
+    color: #ffffff;
+    border: 1.5px solid #ffffff;
+    border-radius: 50%;
+    width: 19px;
+    height: 19px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 9.5px;
+    box-shadow: 0 1px 6px rgba(34, 197, 94, 0.70);
+  }}
+  .depot-badge {{
+    background: linear-gradient(135deg, #2563eb, #1e40af);
+    color: #ffffff;
+    border: 2.5px solid #ffffff;
+    border-radius: 50%;
+    width: 32px;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 800;
+    font-size: 15px;
+    box-shadow: 0 3px 14px rgba(37, 99, 235, 0.85);
+  }}
+  .map-legend {{
+    background: rgba(14, 17, 23, 0.88);
+    backdrop-filter: blur(8px);
+    color: #f0f2f6;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(255,255,255,0.14);
+    font-size: 11.5px;
+    line-height: 1.65;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+  }}
+  .legend-title {{
+    font-weight: 700;
+    font-size: 12px;
+    margin-bottom: 5px;
+    color: #ffffff;
+  }}
+  .dot {{
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    margin-right: 7px;
+    vertical-align: middle;
+  }}
+  .line-swatch {{
+    display: inline-block;
+    width: 16px;
+    height: 3px;
+    margin-right: 7px;
+    vertical-align: middle;
+    border-radius: 2px;
+  }}
+  .leaflet-popup-content-wrapper {{
+    background: #161b22;
+    color: #f0f6fc;
+    border: 1px solid rgba(255,255,255,0.15);
+    border-radius: 10px;
+  }}
+  .leaflet-popup-tip {{
+    background: #161b22;
+  }}
+  .leaflet-tooltip {{
+    background: rgba(15, 23, 42, 0.94);
+    color: #f8fafc;
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 8px;
+    font-size: 11.5px;
+    padding: 5px 8px;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.45);
+  }}
+  .dark-tiles {{
+    filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(92%);
+  }}
+"""
+
+
+def build_damage_distribution_map(
+    region_df: pd.DataFrame,
+    depot: Tuple[float, float],
+    region_id: str,
+    prob_threshold: float = 0.70,
+    medium_threshold: float = 0.45,
+    height_px: int = 490,
+) -> str:
+    """Harita 1 — Yalnızca binaların risk dağılımını ve başlangıç üssünü gösterir (rota çizgisi yok)."""
+    center_lat, center_lon, _ = get_geo_center(region_id)
+    depot_lat, depot_lon = pixel_to_latlon(depot[0], depot[1], center_lat, center_lon)
+
+    buildings_js = []
+    for _, row in region_df.iterrows():
+        b_id = str(row["building_id"])
+        lat, lon = pixel_to_latlon(
+            float(row["center_x"]), float(row["center_y"]), center_lat, center_lon
+        )
+        prob = float(row["damage_prob"])
+        if prob >= prob_threshold:
+            tier = "high"
+            tier_tr = "Acil Müdahale"
+        elif prob >= medium_threshold:
+            tier = "medium"
+            tier_tr = "Orta Riskli"
+        else:
+            tier = "low"
+            tier_tr = "Hasarsız / Düşük Riskli"
+        buildings_js.append(
+            {
+                "id": b_id,
+                "short_id": b_id.split("_")[-1],
+                "lat": lat,
+                "lon": lon,
+                "prob_pct": round(prob * 100.0, 1),
+                "risk": round(float(row["risk_score"]), 3),
+                "tier": tier,
+                "tier_tr": tier_tr,
+            }
+        )
+
+    buildings_json = json.dumps(buildings_js, ensure_ascii=False)
+    base_css = _leaflet_base_css(height_px=height_px)
+
+    return f"""
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>{base_css}</style>
+</head>
+<body>
+<div id="map"></div>
+<script>
+  const buildings = {buildings_json};
+  const satelliteLayer = L.tileLayer(
+    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}',
+    {{ attribution: 'Esri World Imagery', maxZoom: 19 }}
+  );
+  const darkLayer = L.tileLayer(
+    'https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',
+    {{ attribution: 'OpenStreetMap (Koyu Tema)', maxZoom: 19, className: 'dark-tiles' }}
+  );
+  const streetLayer = L.tileLayer(
+    'https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',
+    {{ attribution: 'OpenStreetMap', maxZoom: 19 }}
+  );
+
+  const map = L.map('map', {{
+    center: [{center_lat}, {center_lon}],
+    zoom: 16,
+    layers: [satelliteLayer],
+    zoomControl: true
+  }});
+
+  L.control.layers(
+    {{
+      "🛰️ Uydu": satelliteLayer,
+      "🌑 Koyu": darkLayer,
+      "🗺️ Sokak": streetLayer
+    }},
+    null,
+    {{ position: 'topright' }}
+  ).addTo(map);
+
+  const bounds = [[{depot_lat}, {depot_lon}]];
+
+  buildings.forEach(b => {{
+    bounds.push([b.lat, b.lon]);
+    const colorMap = {{ high: '#ff3b30', medium: '#ff9800', low: '#22c55e' }};
+    const radiusMap = {{ high: 8.5, medium: 7.0, low: 5.8 }};
+    const col = colorMap[b.tier] || '#22c55e';
+
+    if (b.tier === 'high') {{
+      L.circle([b.lat, b.lon], {{
+        radius: 30 + b.risk * 20,
+        color: '#ff3b30',
+        weight: 1,
+        opacity: 0.45,
+        fillColor: '#ff3b30',
+        fillOpacity: 0.18
+      }}).addTo(map);
+    }} else if (b.tier === 'medium') {{
+      L.circle([b.lat, b.lon], {{
+        radius: 22,
+        color: '#ff9800',
+        weight: 1,
+        opacity: 0.35,
+        fillColor: '#ff9800',
+        fillOpacity: 0.13
+      }}).addTo(map);
+    }}
+
+    const infoHtml = `
+      <div style="min-width:175px;">
+        <div style="font-weight:800;color:${{col}};margin-bottom:4px;">${{b.tier_tr}}</div>
+        <div><b>Bina ID:</b> ${{b.short_id}}</div>
+        <div><b>Hasar Olasılığı (P_i):</b> %${{b.prob_pct}}</div>
+        <div><b>Risk Skoru (R_i):</b> ${{b.risk}}</div>
+      </div>`;
+
+    L.circleMarker([b.lat, b.lon], {{
+      radius: radiusMap[b.tier] || 6,
+      color: '#ffffff',
+      weight: 1.5,
+      fillColor: col,
+      fillOpacity: 0.94
+    }}).bindTooltip(infoHtml, {{ direction: 'top', offset: [0, -6] }})
+      .bindPopup(infoHtml)
+      .addTo(map);
+  }});
+
+  // Kurtarma Ekibi Başlangıç Üssü (★)
+  const depotIcon = L.divIcon({{
+    className: '',
+    html: '<div class="depot-badge">★</div>',
+    iconSize: [32, 32],
+    iconAnchor: [16, 16]
+  }});
+  L.marker([{depot_lat}, {depot_lon}], {{ icon: depotIcon, zIndexOffset: 1000 }})
+    .bindTooltip('<b>Kurtarma Ekibi Başlangıç Üssü (★)</b>', {{ direction: 'top', offset: [0, -14] }})
+    .bindPopup('<b>🚑 Kurtarma Ekibi Başlangıç Üssü (★)</b><br/>Operasyon çıkış merkezi')
+    .addTo(map);
+
+  const legend = L.control({{ position: 'bottomleft' }});
+  legend.onAdd = function() {{
+    const div = L.DomUtil.create('div', 'map-legend');
+    div.innerHTML = `
+      <div class="legend-title">Hasar Dağılımı</div>
+      <div><span class="dot" style="background:#2563eb;border:1.5px solid #fff;"></span>Başlangıç Üssü (★)</div>
+      <div><span class="dot" style="background:#ff3b30;border:1.5px solid #fff;"></span>Acil Müdahale (P ≥ %{int(prob_threshold * 100)})</div>
+      <div><span class="dot" style="background:#ff9800;border:1.5px solid #fff;"></span>Orta Riskli (%{int(medium_threshold * 100)}–%{int(prob_threshold * 100)})</div>
+      <div><span class="dot" style="background:#22c55e;border:1.5px solid #fff;"></span>Hasarsız / Düşük Riskli</div>
+    `;
+    return div;
+  }};
+  legend.addTo(map);
+
+  if (bounds.length > 0) {{
+    map.fitBounds(bounds, {{ padding: [36, 36], maxZoom: 17 }});
+  }}
+</script>
+</body>
+</html>
+"""
+
+
+def build_rescue_route_map(
+    stops: List[Dict],
+    depot: Tuple[float, float],
+    region_id: str,
+    prob_threshold: float = 0.70,
+    medium_threshold: float = 0.45,
+    return_to_depot: bool = False,
+    height_px: int = 490,
+) -> str:
+    """Harita 2 — Yalnızca aktif rotadaki durakları, katmanlı 2-opt rota çizgisini ve başlangıç üssünü gösterir."""
+    center_lat, center_lon, _ = get_geo_center(region_id)
+    depot_lat, depot_lon = pixel_to_latlon(depot[0], depot[1], center_lat, center_lon)
+
+    route_points_js = [
+        {
+            "lat": depot_lat,
+            "lon": depot_lon,
+            "order": 0,
+            "tier": "depot",
+            "tier_num": 0,
+            "label": "Kurtarma Ekibi Başlangıç Üssü (★)",
+        }
+    ]
+    for s in stops:
+        lat, lon = pixel_to_latlon(
+            float(s["center_x"]), float(s["center_y"]), center_lat, center_lon
+        )
+        s_prob = float(s["damage_prob"])
+        t_num = int(
+            s.get("tier", 1 if s_prob >= prob_threshold else (2 if s_prob >= medium_threshold else 3))
+        )
+        s_tier = {1: "high", 2: "medium", 3: "low"}.get(t_num, "low")
+        b_id = str(s["building_id"])
+        route_points_js.append(
+            {
+                "lat": lat,
+                "lon": lon,
+                "order": int(s["order"]),
+                "tier": s_tier,
+                "tier_num": t_num,
+                "id": b_id,
+                "short_id": b_id.split("_")[-1],
+                "prob_pct": round(s_prob * 100.0, 1),
+                "risk": round(float(s["risk_score"]), 3),
+                "step_dist": round(float(s.get("step_distance", 0.0)), 1),
+            }
+        )
+    if return_to_depot and len(route_points_js) > 1:
+        route_points_js.append(
+            {
+                "lat": depot_lat,
+                "lon": depot_lon,
+                "order": -1,
+                "tier": "return",
+                "tier_num": 0,
+                "label": "Üsse Dönüş",
+            }
+        )
+
+    route_json = json.dumps(route_points_js, ensure_ascii=False)
+    base_css = _leaflet_base_css(height_px=height_px)
+
+    return f"""
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>{base_css}</style>
+</head>
+<body>
+<div id="map"></div>
+<script>
+  const routePoints = {route_json};
+
+  const satelliteLayer = L.tileLayer(
+    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}',
+    {{ attribution: 'Esri World Imagery', maxZoom: 19 }}
+  );
+  const darkLayer = L.tileLayer(
+    'https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',
+    {{ attribution: 'OpenStreetMap (Koyu Tema)', maxZoom: 19, className: 'dark-tiles' }}
+  );
+  const streetLayer = L.tileLayer(
+    'https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',
+    {{ attribution: 'OpenStreetMap', maxZoom: 19 }}
+  );
+
+  const map = L.map('map', {{
+    center: [{center_lat}, {center_lon}],
+    zoom: 16,
+    layers: [satelliteLayer],
+    zoomControl: true
+  }});
+
+  L.control.layers(
+    {{
+      "🛰️ Uydu": satelliteLayer,
+      "🌑 Koyu": darkLayer,
+      "🗺️ Sokak": streetLayer
+    }},
+    null,
+    {{ position: 'topright' }}
+  ).addTo(map);
+
+  const bounds = [];
+
+  // 1. Sade, kesintisiz ve katman renkli Optimize Rota çizgisi (K1 -> K2 -> K3 -> Dönüş)
+  if (routePoints.length > 1) {{
+    const segStyleByTier = {{
+      high: {{ color: '#38bdf8', weight: 3.6, opacity: 0.98, dash: null, arrowMinLen: 0.00035, arrowStep: 1, arrowSize: 14 }},
+      medium: {{ color: '#ff9800', weight: 2.8, opacity: 0.94, dash: null, arrowMinLen: 0.00035, arrowStep: 1, arrowSize: 13 }},
+      low: {{ color: '#4ade80', weight: 2.3, opacity: 0.88, dash: null, arrowMinLen: 0.00045, arrowStep: 1, arrowSize: 12 }},
+      return: {{ color: '#cbd5e1', weight: 2.0, opacity: 0.78, dash: '6, 6', arrowMinLen: 0.00045, arrowStep: 1, arrowSize: 12 }}
+    }};
+
+    const tierSegCounter = {{ high: 0, medium: 0, low: 0, return: 0 }};
+
+    for (let i = 0; i < routePoints.length - 1; i++) {{
+      const a = routePoints[i];
+      const b = routePoints[i + 1];
+      const tierKey = b.tier in segStyleByTier ? b.tier : 'high';
+      const st = segStyleByTier[tierKey];
+      const segLatLngs = [[a.lat, a.lon], [b.lat, b.lon]];
+
+      L.polyline(segLatLngs, {{
+        color: '#020617',
+        weight: st.weight + 2.0,
+        opacity: st.opacity * 0.55,
+        dashArray: st.dash
+      }}).addTo(map);
+
+      L.polyline(segLatLngs, {{
+        color: st.color,
+        weight: st.weight,
+        opacity: st.opacity,
+        dashArray: st.dash
+      }}).addTo(map);
+
+      const dLat = b.lat - a.lat;
+      const dLon = b.lon - a.lon;
+      const segLen = Math.hypot(dLat, dLon);
+      const stepIdx = tierSegCounter[tierKey]++;
+      if (stepIdx % st.arrowStep === 0 && segLen > st.arrowMinLen) {{
+        const midLat = (a.lat + b.lat) / 2;
+        const midLon = (a.lon + b.lon) / 2;
+        const angleDeg = Math.atan2(dLon, dLat) * 180 / Math.PI;
+        const sz = st.arrowSize;
+        const svgArrow = `
+          <svg width="${{sz}}" height="${{sz}}" viewBox="0 0 16 16"
+               style="transform: rotate(${{angleDeg}}deg); display:block; filter: drop-shadow(0 0 2px rgba(0,0,0,0.9));">
+            <polygon points="8,1 14,14 8,10.5 2,14" fill="${{st.color}}" stroke="#ffffff" stroke-width="1.4" stroke-linejoin="round"/>
+          </svg>`;
+        const arrowIcon = L.divIcon({{
+          className: '',
+          html: svgArrow,
+          iconSize: [sz, sz],
+          iconAnchor: [sz / 2, sz / 2]
+        }});
+        L.marker([midLat, midLon], {{ icon: arrowIcon, interactive: false, zIndexOffset: 650 }}).addTo(map);
+      }}
+    }}
+  }}
+
+  // 2. Başlangıç Üssü (Depot)
+  const depotPt = routePoints[0];
+  bounds.push([depotPt.lat, depotPt.lon]);
+  const depotIcon = L.divIcon({{
+    className: '',
+    html: '<div class="depot-badge">★</div>',
+    iconSize: [32, 32],
+    iconAnchor: [16, 16]
+  }});
+  L.marker([depotPt.lat, depotPt.lon], {{ icon: depotIcon, zIndexOffset: 1000 }})
+    .bindTooltip('<b>Kurtarma Ekibi Başlangıç Üssü (★)</b>', {{ direction: 'top', offset: [0, -14] }})
+    .bindPopup('<b>🚑 Kurtarma Ekibi Başlangıç Üssü (★)</b><br/>Operasyon çıkış merkezi')
+    .addTo(map);
+
+  // 3. Yalnızca Aktif Rotadaki Numaralı Duraklar (1, 2, 3...)
+  routePoints.slice(1).forEach(p => {{
+    if (p.order <= 0) return;
+    bounds.push([p.lat, p.lon]);
+    const isHigh = p.tier === 'high';
+    const isMed = p.tier === 'medium';
+    const badgeClass = isHigh ? 'stop-badge' : (isMed ? 'stop-badge-medium' : 'stop-badge-low');
+    const sz = isHigh ? 24 : (isMed ? 21 : 19);
+    const titleColor = isHigh ? '#ff6b6b' : (isMed ? '#ffa726' : '#4ade80');
+    const tierLabel = isHigh ? 'Katman 1 — Acil Müdahale' : (isMed ? 'Katman 2 — Orta Riskli' : 'Katman 3 — Düşük Riskli');
+
+    const infoHtml = `
+      <div style="min-width:190px;">
+        <div style="font-weight:800;color:${{titleColor}};margin-bottom:4px;">
+          Durak #${{p.order}} · ${{p.short_id}}
+        </div>
+        <div><b>Öncelik:</b> ${{tierLabel}}</div>
+        <div><b>Hasar Olasılığı (P_i):</b> %${{p.prob_pct}}</div>
+        <div><b>Risk Skoru (R_i):</b> ${{p.risk}}</div>
+        <div><b>Segment Mesafesi:</b> ${{p.step_dist}} br</div>
+      </div>`;
+
+    const stopIcon = L.divIcon({{
+      className: '',
+      html: `<div class="${{badgeClass}}">${{p.order}}</div>`,
+      iconSize: [sz, sz],
+      iconAnchor: [sz / 2, sz / 2]
+    }});
+    L.marker([p.lat, p.lon], {{ icon: stopIcon, zIndexOffset: isHigh ? 900 : (isMed ? 800 : 700) }})
+      .bindTooltip(infoHtml, {{ direction: 'top', offset: [0, -10] }})
+      .bindPopup(infoHtml)
+      .addTo(map);
+  }});
+
+  const legend = L.control({{ position: 'bottomleft' }});
+  legend.onAdd = function() {{
+    const div = L.DomUtil.create('div', 'map-legend');
+    div.innerHTML = `
+      <div class="legend-title">Katmanlı Rota Akışı</div>
+      <div><span class="dot" style="background:#2563eb;border:1.5px solid #fff;"></span>Başlangıç Üssü (★)</div>
+      <div><span class="line-swatch" style="background:#38bdf8;"></span>Katman 1 — Acil Müdahale (Kırmızı)</div>
+      <div><span class="line-swatch" style="background:#ff9800;"></span>Katman 2 — Orta Riskli (Turuncu)</div>
+      <div><span class="line-swatch" style="background:#4ade80;"></span>Katman 3 — Düşük Riskli (Yeşil)</div>
+    `;
+    return div;
+  }};
+  legend.addTo(map);
+
+  if (bounds.length > 0) {{
+    map.fitBounds(bounds, {{ padding: [36, 36], maxZoom: 17 }});
+  }}
+</script>
+</body>
+</html>
+"""
+
+
+def inject_custom_css() -> None:
+    st.markdown(
+        """
+        <style>
+        .block-container {
+            padding-top: 1.5rem;
+            padding-bottom: 2rem;
+        }
+        .kpi-card {
+            background: linear-gradient(145deg, rgba(30, 35, 46, 0.92), rgba(20, 24, 33, 0.95));
+            border: 1px solid rgba(255, 255, 255, 0.09);
+            border-radius: 14px;
+            padding: 16px 18px;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+        }
+        .kpi-label {
+            font-size: 0.80rem;
+            color: #94a3b8;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            margin-bottom: 6px;
+            font-weight: 600;
+        }
+        .kpi-value {
+            font-size: 1.65rem;
+            font-weight: 800;
+            color: #f8fafc;
+            line-height: 1.15;
+        }
+        .kpi-sub {
+            font-size: 0.78rem;
+            color: #94a3b8;
+            margin-top: 6px;
+        }
+        .region-card {
+            background: rgba(24, 29, 40, 0.85);
+            border-radius: 12px;
+            padding: 14px 16px;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            margin-bottom: 10px;
+        }
+        .mission-step {
+            background: rgba(30, 36, 48, 0.88);
+            border: 1px solid rgba(56, 189, 248, 0.28);
+            border-radius: 10px;
+            padding: 10px 12px;
+            text-align: center;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_kpi_card(label: str, value: str, sub: str, accent: str = "#38bdf8") -> None:
+    st.markdown(
+        f"""
+        <div class="kpi-card" style="border-top: 3px solid {accent};">
+            <div class="kpi-label">{label}</div>
+            <div class="kpi-value">{value}</div>
+            <div class="kpi-sub">{sub}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
 
 def main() -> None:
     st.set_page_config(
-        page_title="Afet Hasar Tespiti & Rota Planlama Ajanı",
+        page_title="Afet Hasar Tespiti & Kurtarma Rota Ajanı",
         page_icon="🛰️",
         layout="wide",
     )
+    inject_custom_css()
 
-    mod_prioritize, mod_route, mod_app = load_pipeline_modules()
-
-    st.title("🛰️ Görüntü Tabanlı Afet Hasar Tespiti ve Rota Planlama Ajanı")
-    st.caption(
-        "xBD (xView2) Uydu Görüntüleri • MobileNetV2 Hasar Algı Modeli • "
-        "Siamese U-Net Kademeli Eşik Önceliklendirme • Risk-Ağırlıklı En Yakın Komşu + 2-opt Rota"
-    )
+    mod_prioritize, mod_route, mod_app = get_pipeline_modules()
 
     # -------------------------------------------------------------------------
-    # SIDEBAR — Canlı Parametre / Senaryo Kontrolü
+    # SIDEBAR — Canlı Senaryo & Parametreler (Korunur)
     # -------------------------------------------------------------------------
     st.sidebar.header("🎛️ Canlı Senaryo & Parametreler")
 
@@ -133,7 +771,9 @@ def main() -> None:
 
     demo_seed = 42
     if source_mode == "Demo Verisi (Sentetik Deprem Sahnesi)":
-        demo_seed = int(st.sidebar.number_input("Demo Rastgelelik Tohumu (Seed)", min_value=1, max_value=9999, value=42))
+        demo_seed = int(
+            st.sidebar.number_input("Demo Rastgelelik Tohumu (Seed)", min_value=1, max_value=9999, value=42)
+        )
 
     st.sidebar.subheader("📍 Kurtarma Ekibi Başlangıç (Depot)")
     col_sx, col_sy = st.sidebar.columns(2)
@@ -165,16 +805,27 @@ def main() -> None:
 
     st.sidebar.subheader("🧭 Rota Seçenekleri")
     critical_only = st.sidebar.checkbox("Yalnızca CRITICAL bölgeleri rotaya al", value=True)
+    include_medium_in_route = st.sidebar.checkbox(
+        "Orta riskli (ikincil) binaları da rotaya ekle (P ≥ 0.45)", value=False
+    )
+    include_low_in_route = st.sidebar.checkbox(
+        "Hasarsız / Düşük riskli binaları da rotaya ekle", value=False
+    )
     return_to_depot = st.sidebar.checkbox("Başlangıç noktasına geri dön", value=False)
-    max_stops_val = int(st.sidebar.number_input("Maksimum durak (0 = sınırsız)", min_value=0, max_value=500, value=0))
+    max_stops_val = int(
+        st.sidebar.number_input("Maksimum durak (0 = sınırsız)", min_value=0, max_value=500, value=0)
+    )
     max_stops = max_stops_val if max_stops_val > 0 else None
 
-    save_live_outputs = st.sidebar.button("💾 Güncel Senaryoyu data/outputs/ Altına Kaydet", use_container_width=True)
+    save_live_outputs = st.sidebar.button(
+        "💾 Güncel Senaryoyu data/outputs/ Altına Kaydet", use_container_width=True
+    )
 
     # -------------------------------------------------------------------------
     # CANLI HESAPLAMA (Katman 3 + Katman 4)
     # -------------------------------------------------------------------------
     base_df, active_source_label = load_source_dataframe(source_mode, mod_app, demo_seed)
+    medium_threshold = min(0.45, max(0.10, prob_threshold - 0.05))
 
     scored_df, regional_summaries = mod_prioritize.prioritize_buildings(
         buildings_df=base_df,
@@ -194,6 +845,10 @@ def main() -> None:
         critical_only=critical_only,
         return_to_depot=return_to_depot,
         max_stops=max_stops,
+        intervention_threshold=prob_threshold,
+        medium_threshold=medium_threshold,
+        include_medium=include_medium_in_route,
+        include_low=include_low_in_route,
     )
 
     if save_live_outputs:
@@ -204,68 +859,304 @@ def main() -> None:
         )
         st.sidebar.success("Senaryo çıktıları `data/outputs/` altına kaydedildi!")
 
-    # Veri kalitesi ve model dosyalarını oku
     filtering_stats = read_json_if_exists(PROCESSED_DIR / "filtering_stats.json")
     eval_report = read_json_if_exists(OUTPUTS_DIR / "evaluation_report.json")
     cropped_meta_df = read_csv_if_exists(CROPPED_DIR / "buildings_metadata.csv")
     rejected_df = read_csv_if_exists(PROCESSED_DIR / "rejected_buildings.csv")
 
     # -------------------------------------------------------------------------
-    # ÖZET KPI KARTLARI
+    # ÜST BAŞLIK & OPERASYONEL KPI KARTLARI
     # -------------------------------------------------------------------------
-    total_active_buildings = len(scored_df)
-    n_candidates = int(scored_df["is_intervention_candidate"].sum()) if not scored_df.empty else 0
-
-    if isinstance(filtering_stats, dict):
-        total_rejected = (
-            int(filtering_stats.get("skipped_small_size", 0))
-            + int(filtering_stats.get("skipped_aspect_ratio", 0))
-            + int(filtering_stats.get("skipped_large_area_outlier", 0))
-            + int(filtering_stats.get("visually_excluded", 0))
-        )
-        n_damaged_meta = int(filtering_stats.get("final_damaged", filtering_stats.get("kept_damaged", 0)))
-        n_undamaged_meta = int(filtering_stats.get("final_undamaged", filtering_stats.get("kept_undamaged", 0)))
-    elif cropped_meta_df is not None and "label" in cropped_meta_df.columns:
-        total_rejected = len(rejected_df) if rejected_df is not None else 0
-        n_damaged_meta = int((cropped_meta_df["label"] == 1).sum())
-        n_undamaged_meta = int((cropped_meta_df["label"] == 0).sum())
-    else:
-        total_rejected = 0
-        n_damaged_meta = int((scored_df["label"] == 1).sum()) if "label" in scored_df.columns else n_candidates
-        n_undamaged_meta = total_active_buildings - n_damaged_meta
-
-    top_region = regional_summaries[0] if regional_summaries else None
-    top_rho_pct = top_region["damage_density_pct"] if top_region else 0.0
-    top_priority = top_region["priority_code"] if top_region else "LOW"
-
-    kpi1, kpi2, kpi3, kpi4, kpi5 = st.columns(5)
-    kpi1.metric("İşlenen Bina (Aktif)", f"{total_active_buildings:,}")
-    kpi2.metric("Elenen / Ayıklanan", f"{total_rejected:,}")
-    kpi3.metric("Damaged / Undamaged", f"{n_damaged_meta} / {n_undamaged_meta}")
-    kpi4.metric(f"Müdahale Adayı (P≥{prob_threshold:.2f})", f"{n_candidates:,}")
-    kpi5.metric("Maks. Hasar Yoğunluğu (ρ)", f"%{top_rho_pct:.2f}", delta=top_priority)
-
-    st.markdown(
-        f"**Aktif Veri Kaynağı:** `{active_source_label}` &nbsp;|&nbsp; "
-        f"**En Kritik Bölge Seviyesi:** {priority_badge_html(top_priority)}",
-        unsafe_allow_html=True,
+    st.markdown("## 🛰️ Afet Hasar Tespiti ve Arama-Kurtarma Rota Merkezi")
+    st.caption(
+        "Uydu görüntüleri üzerinden otomatik hasar tespiti, kritik bölge önceliklendirmesi ve canlı kurtarma rotası"
     )
 
+    top_region = regional_summaries[0] if regional_summaries else None
+    top_priority = top_region["priority_code"] if top_region else "LOW"
+    top_rho_pct = top_region["damage_density_pct"] if top_region else 0.0
+    pr_label, pr_color, _ = priority_tr_badge(top_priority)
+
+    n_candidates = int(scored_df["is_intervention_candidate"].sum()) if not scored_df.empty else 0
+    n_critical_regions = sum(1 for r in regional_summaries if r["priority_code"] == "CRITICAL")
+    saved_pct = float(route_payload.get("distance_saved_pct", 0.0))
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        render_kpi_card(
+            "Bölge Alarm Seviyesi",
+            top_priority,
+            pr_label,
+            accent=pr_color,
+        )
+    with c2:
+        render_kpi_card(
+            "Acil Müdahale Hedefi",
+            f"{n_candidates} Bina",
+            f"Toplam {len(scored_df)} bina içinden (P ≥ %{int(prob_threshold * 100)})",
+            accent="#ff4b4b",
+        )
+    with c3:
+        render_kpi_card(
+            "En Yüksek Hasar Yoğunluğu",
+            f"%{top_rho_pct:.1f}",
+            f"{n_critical_regions} kritik afet bölgesi tespit edildi",
+            accent="#ffa726",
+        )
+    with c4:
+        render_kpi_card(
+            "Rota Optimizasyon Kazanımı",
+            f"%{saved_pct:.1f}",
+            f"2-opt ile kısaltılmış {route_payload.get('total_stops', 0)} hedefli kurtarma turu",
+            accent="#38bdf8",
+        )
+
+    st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+
     # -------------------------------------------------------------------------
-    # SEKMELER
+    # SEKMELER (Operasyonel Harita İlk Sırada, Teknik Skor/Düğüm Tabloları 2. Sekmede)
     # -------------------------------------------------------------------------
-    tab_route, tab_quality, tab_model, tab_raw = st.tabs(
+    tab_map, tab_scores, tab_quality, tab_model, tab_raw = st.tabs(
         [
-            "🗺️ Önceliklendirme & Rota Planlama",
+            "🗺️ Afet Haritası & Kurtarma Rotası",
+            "📊 Risk Skorları & Rota Detayları",
             "🔍 Veri Kalitesi & Görsel Ayıklama",
             "🧠 Model Performansı (MobileNetV2)",
             "📄 Ham JSON & Çıktılar",
         ]
     )
 
-    # --- SEKME 1: ÖNCELİKLENDİRME VE ROTA PLANLAMA ---
-    with tab_route:
-        st.subheader("Bölgesel Hasar Yoğunluğu Özeti (Siamese U-Net Eşik Uyarlaması)")
+    # =========================================================================
+    # SEKME 1: OPERASYONEL HARİTA & KURTARMA ROTASI (İlk Bakış Ekranı)
+    # =========================================================================
+    with tab_map:
+        region_ids = [r["region_id"] for r in regional_summaries] if regional_summaries else []
+        if region_ids:
+            col_sel, col_info = st.columns([1.4, 2.0])
+            with col_sel:
+                selected_region = st.selectbox(
+                    "📍 Haritada Odaklanılacak Afet Bölgesi",
+                    options=region_ids,
+                    index=0,
+                    format_func=lambda rid: (
+                        f"{get_geo_center(rid)[2]}  •  [{next((r['priority_code'] for r in regional_summaries if r['region_id'] == rid), '-')}]"
+                    ),
+                )
+            selected_reg_summary = next(
+                (r for r in regional_summaries if r["region_id"] == selected_region), top_region
+            )
+            with col_info:
+                s_pr = selected_reg_summary["priority_code"]
+                s_lbl, s_col, s_bg = priority_tr_badge(s_pr)
+                _, _, sel_title = get_geo_center(selected_region)
+                st.markdown(
+                    f"""
+                    <div style="margin-top:26px;padding:10px 16px;border-radius:10px;background:{s_bg};
+                    border:1px solid {s_col};color:#f8fafc;font-size:0.92rem;display:flex;
+                    flex-wrap:wrap;align-items:center;gap:10px;">
+                    <span style="font-weight:700;color:#ffffff;">{sel_title}</span>
+                    <span style="opacity:0.45;">|</span>
+                    <b style="color:{s_col};">{s_lbl}</b>
+                    <span style="opacity:0.45;">•</span>
+                    <span>Hasar Yoğunluğu: <b>%{selected_reg_summary['damage_density_pct']:.2f}</b></span>
+                    <span style="opacity:0.45;">•</span>
+                    <span>Acil Müdahale: <b>{selected_reg_summary['candidate_buildings']} / {selected_reg_summary['total_buildings']} bina</b></span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+            region_buildings_df = scored_df[scored_df["region_id"] == selected_region].copy()
+
+            # Seçilen bölge için canlı katmanlı rota hesapla (Katman 1 -> Katman 2 -> Katman 3)
+            region_route = mod_route.plan_rescue_route(
+                risk_df=region_buildings_df,
+                outputs_dir=OUTPUTS_DIR / "_live_preview_map",
+                start_x=float(start_x),
+                start_y=float(start_y),
+                coord_mode="euclidean",
+                critical_only=False,
+                return_to_depot=return_to_depot,
+                max_stops=max_stops,
+                intervention_threshold=prob_threshold,
+                medium_threshold=medium_threshold,
+                include_medium=include_medium_in_route,
+                include_low=include_low_in_route,
+            )
+
+            # İKİ AYRI HARİTA MİMARİSİ (Alt Alta, Tam Genişlik — Ferah ve Net Görünüm)
+            n_reg_high = int((region_buildings_df["damage_prob"] >= prob_threshold).sum())
+            n_reg_med = int(
+                (
+                    (region_buildings_df["damage_prob"] >= medium_threshold)
+                    & (region_buildings_df["damage_prob"] < prob_threshold)
+                ).sum()
+            )
+            n_reg_low = int((region_buildings_df["damage_prob"] < medium_threshold).sum())
+
+            st.markdown("### 🔴 1. Harita — Hasar ve Öncelik Haritası (Bölgesel Durum Görünümü)")
+            st.caption(
+                f"Rota çizgisi olmadan saf hasar dağılımı • "
+                f"Acil Müdahale: {n_reg_high} bina | Orta Riskli: {n_reg_med} bina | "
+                f"Hasarsız / Düşük Riskli: {n_reg_low} bina"
+            )
+            damage_map_html = build_damage_distribution_map(
+                region_df=region_buildings_df,
+                depot=(float(start_x), float(start_y)),
+                region_id=selected_region,
+                prob_threshold=prob_threshold,
+                medium_threshold=medium_threshold,
+                height_px=500,
+            )
+            components.html(damage_map_html, height=515)
+
+            st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+
+            st.markdown("### 🧭 2. Harita — Optimize Kurtarma Rotası Haritası (Katmanlı + 2-opt)")
+            st.caption(
+                "Yalnızca aktif rota düğümleri • Önce Katman 1 (Acil/Kırmızı), sonra seçiliyse Katman 2 (Orta/Turuncu) ve Katman 3 (Düşük/Yeşil) kesintisiz güzergahı"
+            )
+            route_map_html = build_rescue_route_map(
+                stops=region_route.get("stops", []),
+                depot=(float(start_x), float(start_y)),
+                region_id=selected_region,
+                prob_threshold=prob_threshold,
+                medium_threshold=medium_threshold,
+                return_to_depot=return_to_depot,
+                height_px=520,
+            )
+            components.html(route_map_html, height=535)
+
+            # HARİTA HEMEN ALTI: TAM VE SÖZEL GÜZERGAH DÖKÜMÜ
+            st.divider()
+            stops_list = region_route.get("stops", [])
+            tier_counts = region_route.get("tier_counts", {"1": 0, "2": 0, "3": 0})
+            unit = "km" if region_route.get("distance_unit") == "km" else "br"
+            n_t1 = int(tier_counts.get("1", 0))
+            n_t2 = int(tier_counts.get("2", 0))
+            n_t3 = int(tier_counts.get("3", 0))
+
+            stage_parts = []
+            if n_t1 > 0:
+                stage_parts.append(f"K1 Acil ({n_t1})")
+            if n_t2 > 0:
+                stage_parts.append(f"K2 Orta ({n_t2})")
+            if n_t3 > 0:
+                stage_parts.append(f"K3 Düşük ({n_t3})")
+            stage_flow_str = " → ".join(stage_parts) if stage_parts else "Aktif durak yok"
+
+            st.markdown("### 📋 Optimize Edilmiş Rota Güzergahı")
+
+            s1, s2, s3, s4 = st.columns(4)
+            s1.metric("Toplam Durak Sayısı", f"{len(stops_list)} bina")
+            s2.metric("Acil Müdahale Durağı", f"{n_t1} bina")
+            s3.metric(
+                "Toplam Tahmini Mesafe",
+                f"{region_route.get('optimized_distance', 0):.1f} {unit}",
+                delta=f"%{region_route.get('distance_saved_pct', 0):.1f} 2-opt kazanım",
+            )
+            s4.metric("Katman Geçiş Özeti", stage_flow_str)
+
+            if stops_list:
+                tier_stage_meta = {
+                    1: ("1. Aşama — Acil Müdahale Hedefleri (Öncelikli)", "#ff4b4b", "Acil Müdahale"),
+                    2: ("2. Aşama — Orta Riskli İkincil Kontrol", "#ffa726", "Orta Riskli"),
+                    3: ("3. Aşama — Düşük Riskli Tarama", "#4ade80", "Düşük Riskli"),
+                }
+
+                prev_html = "Kurtarma Ekibi Başlangıç Üssü (<code>★</code>)"
+                active_tier: Optional[int] = None
+                step_blocks: List[str] = []
+
+                for stp in stops_list:
+                    t = int(stp.get("tier", 1))
+                    t_header, t_color, t_short = tier_stage_meta.get(
+                        t, (f"{t}. Aşama — Katman {t}", "#94a3b8", f"Katman {t}")
+                    )
+                    if t != active_tier:
+                        step_blocks.append(
+                            f"<div style='margin:12px 0 6px 0;padding:6px 12px;border-left:4px solid {t_color};"
+                            f"background:rgba(255,255,255,0.04);font-weight:700;color:{t_color};font-size:0.92rem;'>"
+                            f"{t_header}</div>"
+                        )
+                        active_tier = t
+
+                    order_num = int(stp["order"])
+                    short_id = str(stp.get("building_id", f"B{order_num}")).split("_")[-1]
+                    curr_html = f"<b>Durak #{order_num} ({short_id})</b>"
+                    step_blocks.append(
+                        f"<div style='padding:4px 12px;font-size:0.88rem;color:#e2e8f0;line-height:1.6;'>"
+                        f"<b>Adım {order_num}:</b> {prev_html} &rarr; {curr_html} "
+                        f"<span style='color:#94a3b8;'>| Öncelik: <b style='color:{t_color};'>{t_short}</b> "
+                        f"| Risk Skoru (R_i): <b>{float(stp['risk_score']):.2f}</b> "
+                        f"| Segment Mesafesi: <b>{float(stp['step_distance']):.1f} {unit}</b></span></div>"
+                    )
+                    prev_html = curr_html
+
+                if return_to_depot:
+                    step_blocks.append(
+                        f"<div style='margin-top:10px;padding:6px 12px;border-left:4px solid #94a3b8;"
+                        f"background:rgba(255,255,255,0.04);font-size:0.88rem;color:#cbd5e1;'>"
+                        f"<b>Dönüş:</b> {prev_html} &rarr; <b>Kurtarma Ekibi Başlangıç Üssü (<code>★</code>)</b> "
+                        f"<span style='color:#94a3b8;'>| Öncelik: Üsse Dönüş "
+                        f"| Segment Mesafesi: <b>{float(region_route.get('return_distance', 0.0)):.1f} {unit}</b></span></div>"
+                    )
+
+                st.markdown(
+                    "<div style='max-height:380px;overflow-y:auto;padding:10px 12px;border-radius:12px;"
+                    "background:rgba(16,20,28,0.88);border:1px solid rgba(255,255,255,0.09);'>"
+                    + "".join(step_blocks)
+                    + "</div>",
+                    unsafe_allow_html=True,
+                )
+
+                narrative_text = mod_route.format_route_narrative(region_route)
+                col_dl, col_cp = st.columns([1, 3])
+                with col_dl:
+                    st.download_button(
+                        label="⬇️ Güzergah Raporunu İndir (.txt)",
+                        data=narrative_text.encode("utf-8"),
+                        file_name=f"kurtarma_guzergahi_{selected_region}.txt",
+                        mime="text/plain",
+                        use_container_width=True,
+                    )
+                with col_cp:
+                    with st.expander("📄 Tek Tıkla Kopyalanabilir Tam Güzergah Metni"):
+                        st.code(narrative_text, language="text")
+            else:
+                st.warning(
+                    "Mevcut eşik değerleriyle rotaya girecek aktif müdahale hedefi bulunamadı. "
+                    "Sol panelden eşik değerini düşürebilir veya ek katmanları aktif edebilirsiniz."
+                )
+
+            # Bölgesel Durum Kartları
+            st.markdown("### 🚨 Bölgesel Hasar ve Müdahale Durumu")
+            reg_cols = st.columns(min(3, max(1, len(regional_summaries))))
+            for idx, reg in enumerate(regional_summaries):
+                r_lbl, r_col, _ = priority_tr_badge(reg["priority_code"])
+                _, _, nice_name = get_geo_center(reg["region_id"])
+                with reg_cols[idx % len(reg_cols)]:
+                    st.markdown(
+                        f"""
+                        <div class="region-card" style="border-left: 4px solid {r_col};">
+                            <div style="font-weight:700;font-size:1.0rem;color:#f8fafc;">{nice_name}</div>
+                            <div style="font-size:0.8rem;color:{r_col};font-weight:700;margin:4px 0 8px 0;">{r_lbl}</div>
+                            <div style="font-size:0.86rem;color:#cbd5e1;">
+                                Acil Müdahale: <b>{reg['candidate_buildings']} bina</b> ({reg['total_buildings']} taranan)<br/>
+                                Bölgesel Hasar Yoğunluğu: <b>%{reg['damage_density_pct']:.2f}</b>
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+        else:
+            st.info("Haritada gösterilecek bina verisi bulunamadı.")
+
+    # =========================================================================
+    # SEKME 2: RİSK SKORLARI & ROTA DETAYLARI (Teknik Tablolar & Klasik Harita)
+    # =========================================================================
+    with tab_scores:
+        st.subheader("Bölgesel Hasar Yoğunluğu Tablosu")
         if regional_summaries:
             reg_df = pd.DataFrame(regional_summaries)[
                 [
@@ -289,43 +1180,27 @@ def main() -> None:
                 }
             )
             st.dataframe(reg_df, use_container_width=True, hide_index=True)
-        else:
-            st.info("Bölgesel özet hesaplanacak bina kaydı bulunamadı.")
 
         st.divider()
-        col_map, col_stops = st.columns([1.25, 1.0])
+        col_tbl_stops, col_png = st.columns([1.2, 1.0])
 
-        with col_map:
-            st.subheader("Arama-Kurtarma Rota Haritası (Risk-NN + 2-opt)")
-            map_path = live_outputs_dir / "route_map.png"
-            if map_path.exists():
-                st.image(str(map_path), use_container_width=True)
-            else:
-                st.warning("Rota haritası oluşturulamadı.")
-
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Toplam Durak", route_payload.get("total_stops", 0))
-            m2.metric(
-                "2-opt Toplam Mesafe",
-                f"{route_payload.get('optimized_distance', 0):.1f} {route_payload.get('distance_unit', 'px')}",
-            )
-            m3.metric(
-                "2-opt Mesafe Kazanımı",
-                f"%{route_payload.get('distance_saved_pct', 0):.1f}",
-            )
-
-        with col_stops:
-            st.subheader("Ziyaret Edilen Düğüm Sırası")
+        with col_tbl_stops:
+            st.subheader("Ziyaret Edilen Düğüm / Durak Sırası")
             depot = route_payload.get("depot", {"x": start_x, "y": start_y})
             st.caption(
                 f"Başlangıç (Depot): ({depot['x']}, {depot['y']}) • "
-                f"Kapsam: `{route_payload.get('selection_scope', '-')}`"
+                f"Kapsam: `{route_payload.get('selection_scope', '-')}` • "
+                f"Toplam Mesafe: {route_payload.get('optimized_distance', 0):.1f} {route_payload.get('distance_unit', 'px')} "
+                f"(%{route_payload.get('distance_saved_pct', 0):.1f} kazanım)"
             )
             stops = route_payload.get("stops", [])
             if stops:
-                stops_df = pd.DataFrame(stops)[
-                    [
+                stop_cols = [
+                    c
+                    for c in [
                         "order",
+                        "tier",
+                        "priority_tier_label",
                         "building_id",
                         "center_x",
                         "center_y",
@@ -334,9 +1209,13 @@ def main() -> None:
                         "step_distance",
                         "cumulative_distance",
                     ]
-                ].rename(
+                    if c in stops[0]
+                ]
+                stops_df = pd.DataFrame(stops)[stop_cols].rename(
                     columns={
                         "order": "Sıra",
+                        "tier": "Katman",
+                        "priority_tier_label": "Öncelik Katmanı",
                         "building_id": "Bina ID",
                         "center_x": "X",
                         "center_y": "Y",
@@ -346,9 +1225,17 @@ def main() -> None:
                         "cumulative_distance": "Toplam Mesafe",
                     }
                 )
-                st.dataframe(stops_df, use_container_width=True, hide_index=True, height=430)
+                st.dataframe(stops_df, use_container_width=True, hide_index=True, height=390)
             else:
                 st.warning("Mevcut eşik değerleriyle rotaya girecek aktif müdahale adayı bulunamadı.")
+
+        with col_png:
+            st.subheader("Klasik Koordinat Rota Grafiği (route_map.png)")
+            map_path = live_outputs_dir / "route_map.png"
+            if map_path.exists():
+                st.image(str(map_path), use_container_width=True)
+            else:
+                st.info("Statik rota grafiği henüz oluşturulmadı.")
 
         st.divider()
         st.subheader("Bina Bazlı Risk Skorları Tablosu (risk_scores.csv)")
@@ -373,7 +1260,9 @@ def main() -> None:
         ]
         st.dataframe(table_df[display_cols], use_container_width=True, hide_index=True)
 
-    # --- SEKME 2: VERİ KALİTESİ VE GÖRSEL AYIKLAMA ---
+    # =========================================================================
+    # SEKME 3: VERİ KALİTESİ VE GÖRSEL AYIKLAMA
+    # =========================================================================
     with tab_quality:
         st.subheader("Veri Kalitesi Filtreleme Özeti (50 px+ & Alan/En-Boy Filtreleri)")
 
@@ -433,7 +1322,9 @@ def main() -> None:
             with st.expander(f"Elenen Bina Kayıtları (rejected_buildings.csv — {len(rejected_df)} kayıt)"):
                 st.dataframe(rejected_df.head(200), use_container_width=True, hide_index=True)
 
-    # --- SEKME 3: MODEL PERFORMANSI ---
+    # =========================================================================
+    # SEKME 4: MODEL PERFORMANSI
+    # =========================================================================
     with tab_model:
         st.subheader("MobileNetV2 Test Seti Değerlendirme Metrikleri")
         if isinstance(eval_report, dict):
@@ -469,8 +1360,11 @@ def main() -> None:
                 "```bash\npython src/02_train_mobilenet.py --balanced-dir data/processed/balanced\n```"
             )
 
-    # --- SEKME 4: HAM JSON & ÇIKTILAR ---
+    # =========================================================================
+    # SEKME 5: HAM JSON & ÇIKTILAR
+    # =========================================================================
     with tab_raw:
+        st.caption(f"Aktif Veri Kaynağı: `{active_source_label}`")
         col_j1, col_j2 = st.columns(2)
         with col_j1:
             st.markdown("**Aktif Rota Çıktısı (`rescue_route.json`)**")

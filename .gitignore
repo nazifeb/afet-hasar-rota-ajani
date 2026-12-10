@@ -1,0 +1,15 @@
+# Veri ve model dosyaları
+data/raw/*
+data/processed/*
+data/outputs/*
+models/*
+!data/**/.gitkeep
+!models/.gitkeep
+
+# Python ve ortam dosyaları
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+.ipynb_checkpoints/

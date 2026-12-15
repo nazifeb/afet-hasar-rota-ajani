@@ -713,6 +713,201 @@ def plan_rescue_route(
     return route_payload
 
 
+def or_opt_improve(
+    route: Sequence[int],
+    dist_matrix: np.ndarray,
+    return_to_depot: bool = False,
+    max_iterations: int = 500,
+) -> List[int]:
+    """Or-opt yerel arama (1 ve 2 düğümlük blok taşıma) ile toplam rota mesafesini daha da kısaltır."""
+    best = list(route)
+    n = len(best)
+    if n < 4:
+        return best
+
+    best_dist = tour_distance(best, dist_matrix, return_to_depot=return_to_depot)
+    improved = True
+    iteration = 0
+
+    while improved and iteration < max_iterations:
+        improved = False
+        iteration += 1
+        for seg_len in (1, 2):
+            if n <= seg_len + 2:
+                continue
+            for i in range(1, n - seg_len + 1):
+                segment = best[i : i + seg_len]
+                remaining = best[:i] + best[i + seg_len :]
+                for pos in range(1, len(remaining) + 1):
+                    if pos == i:
+                        continue
+                    candidate = remaining[:pos] + segment + remaining[pos:]
+                    cand_dist = tour_distance(
+                        candidate, dist_matrix, return_to_depot=return_to_depot
+                    )
+                    if cand_dist + 1e-9 < best_dist:
+                        best = candidate
+                        best_dist = cand_dist
+                        improved = True
+                        break
+                if improved:
+                    break
+            if improved:
+                break
+
+    return best
+
+
+def plan_global_optimized_route(
+    risk_df: pd.DataFrame,
+    outputs_dir: Path,
+    start_x: float = 0.0,
+    start_y: float = 0.0,
+    coord_mode: str = "euclidean",
+    critical_only: bool = True,
+    return_to_depot: bool = False,
+    max_stops: Optional[int] = None,
+    intervention_threshold: float = 0.70,
+    medium_threshold: float = 0.45,
+    include_medium: bool = False,
+    include_low: bool = False,
+) -> Dict:
+    """Tüm seçili düğümler üzerinde ağırlık ve mesafe bazlı global en kısa rotayı hesaplar.
+
+    Harita 2'deki katmanlı sıradan farklı olarak, tüm aktif düğümleri birlikte değerlendirir:
+    1. Global Risk-Ağırlıklı En Yakın Komşu: C(i, j) = d_ij / (R_j + ε)
+    2. Global 2-opt + Or-opt yerel arama: Çapraz geçişleri ve gereksiz zikzakları temizleyerek
+       toplam rota mesafesini en aza indirir.
+    """
+    depot = (float(start_x), float(start_y))
+    distance_unit = "km" if coord_mode == "haversine" else "px"
+    candidates, scope = select_tiered_candidates(
+        risk_df=risk_df,
+        critical_only=critical_only,
+        intervention_threshold=intervention_threshold,
+        medium_threshold=medium_threshold,
+        include_medium=include_medium,
+        include_low=include_low,
+        max_stops=max_stops,
+    )
+
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    route_json_path = outputs_dir / "global_optimized_route.json"
+
+    if candidates.empty:
+        empty_result = {
+            "status": "NO_CANDIDATES",
+            "algorithm": "Global Risk-Weighted Nearest Neighbor + 2-opt & Or-opt",
+            "selection_scope": scope,
+            "depot": {"x": depot[0], "y": depot[1]},
+            "distance_unit": distance_unit,
+            "return_to_depot": return_to_depot,
+            "total_stops": 0,
+            "tier_counts": {"1": 0, "2": 0, "3": 0},
+            "initial_distance": 0.0,
+            "optimized_distance": 0.0,
+            "return_distance": 0.0,
+            "distance_saved_pct": 0.0,
+            "stops": [],
+        }
+        with route_json_path.open("w", encoding="utf-8") as f:
+            json.dump(empty_result, f, indent=2, ensure_ascii=False)
+        return empty_result
+
+    points: List[Tuple[float, float]] = [depot] + [
+        (float(row["center_x"]), float(row["center_y"])) for _, row in candidates.iterrows()
+    ]
+    risks: List[float] = [0.0] + [float(row["risk_score"]) for _, row in candidates.iterrows()]
+
+    dist_matrix = build_distance_matrix(points, coord_mode=coord_mode)
+    nn_route = risk_weighted_nearest_neighbor(dist_matrix, risks, epsilon=EPSILON)
+    initial_dist = tour_distance(nn_route, dist_matrix, return_to_depot=return_to_depot)
+
+    # Global 2-opt + Or-opt döngüsü: en kısa ve kesişmesiz tur bulunana kadar iyileştir
+    opt_route = two_opt_improve(nn_route, dist_matrix, return_to_depot=return_to_depot)
+    if len(opt_route) <= 85:
+        opt_route = or_opt_improve(opt_route, dist_matrix, return_to_depot=return_to_depot)
+        opt_route = two_opt_improve(opt_route, dist_matrix, return_to_depot=return_to_depot)
+    opt_dist = tour_distance(opt_route, dist_matrix, return_to_depot=return_to_depot)
+
+    stops: List[Dict] = []
+    cumulative_dist = 0.0
+    prev_idx = opt_route[0]
+    tier_counts = {"1": 0, "2": 0, "3": 0}
+
+    for order, node_idx in enumerate(opt_route[1:], start=1):
+        row = candidates.iloc[node_idx - 1]
+        tier = int(row["priority_tier"])
+        step_dist = float(dist_matrix[prev_idx, node_idx])
+        cumulative_dist += step_dist
+        tier_counts[str(tier)] += 1
+        stops.append(
+            {
+                "order": order,
+                "tier": tier,
+                "priority_tier": tier,
+                "priority_tier_label": TIER_LABELS_TR[tier],
+                "building_id": str(row["building_id"]),
+                "disaster_name": str(row.get("disaster_name", "")),
+                "region_id": str(row.get("region_id", "")),
+                "region_priority": str(row.get("region_priority", "")),
+                "center_x": round(float(row["center_x"]), 2),
+                "center_y": round(float(row["center_y"]), 2),
+                "area_px": round(float(row["area_px"]), 2),
+                "damage_prob": round(float(row["damage_prob"]), 4),
+                "risk_score": round(float(row["risk_score"]), 4),
+                "step_distance": round(step_dist, 2),
+                "cumulative_distance": round(cumulative_dist, 2),
+            }
+        )
+        prev_idx = node_idx
+
+    return_dist = (
+        float(dist_matrix[opt_route[-1], opt_route[0]])
+        if (return_to_depot and len(opt_route) > 1)
+        else 0.0
+    )
+    saved_pct = (
+        ((initial_dist - opt_dist) / initial_dist) * 100.0 if initial_dist > 0 else 0.0
+    )
+
+    route_graph = build_route_graph(
+        stops,
+        depot=depot,
+        return_to_depot=return_to_depot,
+        return_distance=return_dist,
+    )
+
+    route_payload = {
+        "status": "OK",
+        "algorithm": "Global Risk-Weighted Nearest Neighbor + 2-opt & Or-opt",
+        "selection_scope": scope,
+        "coord_mode": coord_mode,
+        "distance_unit": distance_unit,
+        "return_to_depot": return_to_depot,
+        "intervention_threshold": intervention_threshold,
+        "medium_threshold": medium_threshold,
+        "include_medium": include_medium,
+        "include_low": include_low,
+        "depot": {"x": depot[0], "y": depot[1]},
+        "total_stops": len(stops),
+        "tier_counts": tier_counts,
+        "graph_nodes": route_graph.number_of_nodes(),
+        "graph_edges": route_graph.number_of_edges(),
+        "initial_distance": round(initial_dist, 2),
+        "optimized_distance": round(opt_dist, 2),
+        "return_distance": round(return_dist, 2),
+        "distance_saved_pct": round(saved_pct, 2),
+        "total_risk_covered": round(sum(s["risk_score"] for s in stops), 4),
+        "stops": stops,
+    }
+
+    with route_json_path.open("w", encoding="utf-8") as f:
+        json.dump(route_payload, f, indent=2, ensure_ascii=False)
+
+    return route_payload
+
+
 def run_route_planning(
     risk_csv: Path,
     outputs_dir: Path,

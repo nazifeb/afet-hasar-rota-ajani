@@ -91,8 +91,8 @@ def _polygon_area(coords: Sequence[Tuple[float, float]]) -> float:
     return abs(area) * 0.5
 
 
-def _score_patch_visual_cv(img: Image.Image) -> float:
-    """Saf NumPy + Pillow ile bina yamasında enkaz/hasar olasılığı P(hasar) ∈ [0.04, 0.97] kestirir."""
+def _raw_rubble_index(img: Image.Image) -> float:
+    """Saf NumPy + Pillow ile tek bir bina yamasının ham enkaz/hasar indeksini hesaplar."""
     rgb = np.asarray(img.convert("RGB").resize((96, 96)), dtype=np.float32) / 255.0
     gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
 
@@ -101,11 +101,11 @@ def _score_patch_visual_cv(img: Image.Image) -> float:
     gx_c = gx[:-1, :]
     gy_c = gy[:, :-1]
     grad_mag = np.hypot(gx_c, gy_c)
-    edge_density = float(np.mean(grad_mag > 0.08))
+    edge_density = float(np.mean(grad_mag > 0.09))
     grad_std = float(np.std(grad_mag))
 
     angles = np.arctan2(gy_c, gx_c)
-    strong_mask = grad_mag > 0.05
+    strong_mask = grad_mag > 0.06
     if int(strong_mask.sum()) >= 20:
         hist, _ = np.histogram(angles[strong_mask], bins=12, range=(-math.pi, math.pi))
         probs = hist.astype(np.float32) / max(1.0, float(hist.sum()))
@@ -122,16 +122,36 @@ def _score_patch_visual_cv(img: Image.Image) -> float:
     sat = np.where(c_max > 1e-5, (c_max - c_min) / np.maximum(c_max, 1e-5), 0.0)
     desat_ratio = float(np.mean(sat < 0.25))
 
-    raw_score = (
-        2.9 * edge_density
-        + 4.2 * grad_std
-        + 1.6 * angle_entropy
-        + 5.5 * local_roughness
-        + 0.7 * desat_ratio
-        - 2.45
+    return float(
+        2.6 * edge_density
+        + 3.8 * grad_std
+        + 1.8 * angle_entropy
+        + 4.5 * local_roughness
+        + 0.9 * desat_ratio
     )
-    prob = 1.0 / (1.0 + math.exp(-max(-10.0, min(10.0, raw_score))))
-    return round(float(np.clip(prob, 0.04, 0.97)), 4)
+
+
+def _score_patches_visual_cv(patches: Sequence[UploadedPatch]) -> np.ndarray:
+    """Ham enkaz indeksini hem mutlak hem de yığın-içi göreli kalibrasyonla P(hasar) ∈ [0.05, 0.96] üretir.
+
+    Yüksek çözünürlüklü İHA/drone fotoğrafları ile düşük çözünürlüklü uydu yamaları arasındaki
+    keskinlik farkını dengeleyerek tüm görsellerin tek sınıfa yığılmasını önler.
+    """
+    raw = np.array([_raw_rubble_index(p.pil_image) for p in patches], dtype=np.float64)
+    if len(raw) == 0:
+        return np.array([], dtype=float)
+
+    abs_logits = raw - 3.35
+    abs_probs = 1.0 / (1.0 + np.exp(-np.clip(abs_logits, -8.0, 8.0)))
+
+    if len(raw) >= 4 and float(np.std(raw)) > 1e-5:
+        z = (raw - float(np.median(raw))) / float(np.std(raw))
+        rel_probs = 1.0 / (1.0 + np.exp(-np.clip(1.35 * z - 0.15, -8.0, 8.0)))
+        probs = 0.35 * abs_probs + 0.65 * rel_probs
+    else:
+        probs = abs_probs
+
+    return np.round(np.clip(probs, 0.05, 0.96), 4)
 
 
 def _predict_via_keras_subprocess(
@@ -207,8 +227,8 @@ def predict_patches_auto(
         if keras_probs is not None:
             return keras_probs, "MobileNetV2 (Eğitilmiş Keras Modeli — İzole Alt İşlem)"
 
-    probs = np.array([_score_patch_visual_cv(p.pil_image) for p in patches], dtype=float)
-    return np.round(probs, 4), "Görsel Doku/Enkaz Analizörü (Hızlı & Çökmesiz Motor)"
+    probs = _score_patches_visual_cv(patches)
+    return probs, "Görsel Doku/Enkaz Analizörü (Kalibre Hızlı Motor)"
 
 
 def _balanced_sample_zip_members(
@@ -431,14 +451,30 @@ def _extract_patches_from_individual_images(
     images: Dict[str, bytes],
     scene_name: str = "canli_yuklenen_afet_bolgesi",
 ) -> List[UploadedPatch]:
-    """Doğrudan yüklenen çoklu bina yaması görsellerini mekansal koordinatlarla paketler."""
+    """Doğrudan yüklenen çoklu bina yaması görsellerini organik kentsel dağılımla paketler."""
     sorted_items = sorted(images.items(), key=lambda kv: kv[0])
     n = len(sorted_items)
-    cols = max(1, int(math.ceil(math.sqrt(n))))
-    rows = max(1, int(math.ceil(n / cols)))
+
+    # Dosya adlarından deterministik tohum üret (aynı yüklemede aynı doğal dağılım)
+    seed_val = sum((idx + 1) * sum(ord(ch) for ch in fname) for idx, (fname, _) in enumerate(sorted_items)) % (2**31 - 1)
+    rng = np.random.default_rng(seed_val or 42)
+
+    # Izgara yerine minimum mesafeli organik kentsel nokta dağılımı (çakışmasız)
+    placed_coords: List[Tuple[float, float]] = []
+    min_sep = max(36.0, min(95.0, 620.0 / max(1.0, math.sqrt(n) * 1.4)))
+
+    for _ in range(n):
+        best_pt = (float(rng.uniform(110.0, 910.0)), float(rng.uniform(110.0, 910.0)))
+        for _attempt in range(45):
+            cand_x = float(rng.uniform(110.0, 910.0))
+            cand_y = float(rng.uniform(110.0, 910.0))
+            if all(math.hypot(cand_x - px, cand_y - py) >= min_sep for px, py in placed_coords):
+                best_pt = (cand_x, cand_y)
+                break
+        placed_coords.append(best_pt)
 
     patches: List[UploadedPatch] = []
-    for idx, (fname, raw_bytes) in enumerate(sorted_items):
+    for idx, ((fname, raw_bytes), (cx, cy)) in enumerate(zip(sorted_items, placed_coords)):
         try:
             with Image.open(io.BytesIO(raw_bytes)) as raw_im:
                 w_px, h_px = raw_im.size
@@ -446,9 +482,6 @@ def _extract_patches_from_individual_images(
         except Exception:
             continue
 
-        r_idx, c_idx = divmod(idx, cols)
-        cx = 120.0 + (c_idx + 0.5) * (780.0 / cols)
-        cy = 120.0 + (r_idx + 0.5) * (780.0 / rows)
         clean_name = Path(fname.split("__")[-1]).stem
         b_id = f"{clean_name}_{idx + 1:03d}"
         patches.append(

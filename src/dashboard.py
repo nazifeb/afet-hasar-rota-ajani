@@ -829,7 +829,7 @@ def render_kpi_card(label: str, value: str, sub: str, accent: str = "#38bdf8") -
 
 def main() -> None:
     st.set_page_config(
-        page_title="Afet Hasar Tespiti ve Rota Planlama Sistemi",
+        page_title="Afet Hasar Tespiti ve Arama-Kurtarma Ajanı",
         layout="wide",
     )
     inject_custom_css()
@@ -1047,7 +1047,7 @@ def main() -> None:
     # -------------------------------------------------------------------------
     # ÜST BAŞLIK, BÖLGE SEÇİMİ VE DİNAMİK KPI KARTLARI
     # -------------------------------------------------------------------------
-    st.markdown("## Afet Hasar Tespiti ve Arama-Kurtarma Karar Destek Sistemi")
+    st.markdown("## Afet Hasar Tespiti ve Arama-Kurtarma Ajanı")
     st.caption(
         f"Aktif Veri Kaynağı: {active_source_label}  |  Toplam Taranan Bina/Bölge: {len(scored_df)}"
     )

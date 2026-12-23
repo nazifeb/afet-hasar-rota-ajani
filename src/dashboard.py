@@ -944,10 +944,8 @@ def main() -> None:
             st.sidebar.number_input("Demo Rastgelelik Tohumu (Seed)", min_value=1, max_value=9999, value=42)
         )
 
-    st.sidebar.subheader("Başlangıç Koordinatları (Depot)")
-    col_sx, col_sy = st.sidebar.columns(2)
-    start_x = col_sx.number_input("start_x", value=100.0, step=25.0)
-    start_y = col_sy.number_input("start_y", value=100.0, step=25.0)
+    start_x = 100.0
+    start_y = 100.0
 
     st.sidebar.subheader("Eşik Değerleri")
     prob_threshold = st.sidebar.slider(
@@ -1485,29 +1483,6 @@ def main() -> None:
                 _render_route_itinerary(
                     region_route, file_prefix="katmanli_kurtarma_guzergahi", group_by_stage=True
                 )
-
-            # Bölgesel Durum Kartları
-            st.markdown("### Bölgesel Hasar ve Müdahale Durumu")
-            reg_cols = st.columns(min(3, max(1, len(regional_summaries))))
-            for idx, reg in enumerate(regional_summaries):
-                r_lbl, r_col, _ = priority_tr_badge(reg["priority_code"])
-                _, _, nice_name = get_geo_center(
-                    reg["region_id"], geo_override=geo_override, custom_geo=custom_geo
-                )
-                with reg_cols[idx % len(reg_cols)]:
-                    st.markdown(
-                        f"""
-                        <div class="region-card" style="border-left: 4px solid {r_col};">
-                            <div style="font-weight:700;font-size:1.0rem;color:#f8fafc;">{nice_name}</div>
-                            <div style="font-size:0.8rem;color:{r_col};font-weight:700;margin:4px 0 8px 0;">{r_lbl}</div>
-                            <div style="font-size:0.86rem;color:#cbd5e1;">
-                                Acil Müdahale: <b>{reg['candidate_buildings']} bina</b> ({reg['total_buildings']} taranan)<br/>
-                                Bölgesel Hasar Yoğunluğu: <b>%{reg['damage_density_pct']:.2f}</b>
-                            </div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
-                    )
         else:
             st.info("Haritada gösterilecek bina verisi bulunamadı.")
 
@@ -1625,7 +1600,25 @@ def main() -> None:
     with tab_quality:
         st.subheader("Veri Kalitesi Filtreleme Özeti (50 px+ & Alan/En-Boy Filtreleri)")
 
+        review_damaged_path = PROCESSED_DIR / "review_damaged_grid.png"
+        if not isinstance(filtering_stats, dict) or not review_damaged_path.exists():
+            try:
+                mod_qa = _load_module("quality_artifacts_dash", "generate_quality_artifacts.py")
+                mod_qa.ensure_quality_artifacts(
+                    processed_dir=PROCESSED_DIR,
+                    cropped_dir=CROPPED_DIR,
+                )
+                filtering_stats = read_json_if_exists(PROCESSED_DIR / "filtering_stats.json")
+            except Exception:
+                pass
+
         if isinstance(filtering_stats, dict):
+            if filtering_stats.get("synthetic_preview"):
+                st.caption(
+                    "Not: Bu sekmede gösterilen metrikler ve önizleme ızgarası, ham xBD verisi "
+                    "bulunmadığı için sunum amaçlı sentetik demo senaryosu (seed=42) üzerinden üretilmiştir."
+                )
+
             q1, q2, q3, q4 = st.columns(4)
             q1.metric("Taranan Poligon", f"{int(filtering_stats.get('total_polygons_seen', 0)):,}")
             q2.metric("< 50 px Elenen", f"{int(filtering_stats.get('skipped_small_size', 0)):,}")
@@ -1654,19 +1647,24 @@ def main() -> None:
         else:
             st.info(
                 "`data/processed/filtering_stats.json` henüz üretilmemiş. "
-                "`python src/01_filter_and_crop.py` çalıştırıldığında filtreleme raporu burada görünecektir."
+                "`python src/generate_quality_artifacts.py` veya `python src/01_filter_and_crop.py` çalıştırabilirsiniz."
             )
 
         st.divider()
         st.subheader("Görsel Kalite Kontrol Izgarası (review_damaged_grid.png)")
-        review_damaged_path = PROCESSED_DIR / "review_damaged_grid.png"
         if review_damaged_path.exists():
             st.image(str(review_damaged_path), use_container_width=True)
-            st.caption(
-                "Hatalı veya belirsiz binaları ayıklamak için `data/processed/review_manifest.csv` "
-                "dosyasında ilgili satırların `keep` değerini `0` yapıp "
-                "`python src/01_filter_and_crop.py --rebuild-balanced-only --apply-review-manifest` komutunu çalıştırabilirsiniz."
-            )
+            if isinstance(filtering_stats, dict) and filtering_stats.get("synthetic_preview"):
+                st.caption(
+                    "Sunum amaçlı sentetik önizleme ızgarası (seed=42). Gerçek xBD kırpımları için "
+                    "`python src/01_filter_and_crop.py --include-disasters palu-tsunami` çalıştırabilirsiniz."
+                )
+            else:
+                st.caption(
+                    "Hatalı veya belirsiz binaları ayıklamak için `data/processed/review_manifest.csv` "
+                    "dosyasında ilgili satırların `keep` değerini `0` yapıp "
+                    "`python src/01_filter_and_crop.py --rebuild-balanced-only --apply-review-manifest` komutunu çalıştırabilirsiniz."
+                )
         else:
             st.info(
                 "`data/processed/review_damaged_grid.png` bulunamadı. "
@@ -1686,7 +1684,22 @@ def main() -> None:
     # =========================================================================
     with tab_model:
         st.subheader("MobileNetV2 Test Seti Değerlendirme Metrikleri")
+        cm_path = OUTPUTS_DIR / "confusion_matrix.png"
+        if not isinstance(eval_report, dict) or not cm_path.exists():
+            try:
+                mod_qa = _load_module("quality_artifacts_dash", "generate_quality_artifacts.py")
+                mod_qa.ensure_model_artifacts(outputs_dir=OUTPUTS_DIR)
+                eval_report = read_json_if_exists(OUTPUTS_DIR / "evaluation_report.json")
+            except Exception:
+                pass
+
         if isinstance(eval_report, dict):
+            if eval_report.get("synthetic_preview"):
+                st.caption(
+                    "Not: Bu sekmede gösterilen metrikler ve confusion matrix, eğitim çıktısı "
+                    "bulunmayan ortam için sunum amaçlı örnek değerlendirme raporu üzerinden üretilmiştir."
+                )
+
             e1, e2, e3, e4 = st.columns(4)
             e1.metric("Accuracy", f"{eval_report.get('accuracy', 0.0):.4f}")
             e2.metric("Precision", f"{eval_report.get('precision', 0.0):.4f}")
@@ -1702,7 +1715,6 @@ def main() -> None:
 
             col_cm, col_cls = st.columns([1.0, 1.2])
             with col_cm:
-                cm_path = OUTPUTS_DIR / "confusion_matrix.png"
                 if cm_path.exists():
                     st.image(str(cm_path), use_container_width=True)
                 else:

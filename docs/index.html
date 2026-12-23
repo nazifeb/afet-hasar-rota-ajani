@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Afet Hasar Tespiti ve Arama-Kurtarma Karar Destek Sistemi</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- SOL PANEL: CANLI SENARYO VE PARAMETRELER -->
+    <aside class="sidebar">
+      <h2>Senaryo ve Parametreler</h2>
+
+      <div class="field">
+        <label for="sourceMode">Veri Kaynağı</label>
+        <select id="sourceMode">
+          <option value="preset">Hazır Deprem Senaryosu (Palu + Meksika)</option>
+          <option value="upload">Yeni Deprem Veri Seti Yükle (Canlı Analiz)</option>
+        </select>
+      </div>
+
+      <div id="uploadSection" style="display:none;">
+        <div class="upload-box">
+          <p>Desteklenen formatlar: xBD sahnesi (.png/.jpg + .json), tek ham uydu/İHA görüntüsü veya çoklu bina görselleri.</p>
+          <input type="file" id="fileInput" multiple accept=".png,.jpg,.jpeg,.webp,.json" style="width:100%;font-size:0.78rem;color:#cbd5e1;" />
+          <div id="fileList" class="file-list"></div>
+          <button id="btnClearFiles" class="btn btn-full" style="display:none;margin-top:6px;">Tümünü Sil</button>
+        </div>
+
+        <div class="field">
+          <label for="geoMode">Harita Coğrafi Konumu</label>
+          <select id="geoMode">
+            <option value="auto">Otomatik (Bölge Adından)</option>
+            <option value="search">Yer / Şehir Adı Ara (Dünya Geneli)</option>
+            <option value="manual">Manuel Koordinat Gir (Enlem / Boylam)</option>
+            <option value="kahramanmaras">Kahramanmaraş (Türkiye)</option>
+            <option value="hatay">Hatay / Antakya (Türkiye)</option>
+            <option value="istanbul">İstanbul / Marmara (Türkiye)</option>
+            <option value="izmir">İzmir (Türkiye)</option>
+            <option value="palu">Palu (Endonezya)</option>
+            <option value="mexico">Meksika (CDMX)</option>
+          </select>
+        </div>
+
+        <div id="geoSearchBox" class="field" style="display:none;">
+          <label for="placeQuery">Şehir, İlçe veya Bölge Adı</label>
+          <div style="display:flex;gap:6px;">
+            <input type="text" id="placeQuery" placeholder="Örn: Denizli, Merkezefendi" />
+            <button id="btnSearchPlace" class="btn btn-primary" type="button">Ara</button>
+          </div>
+          <div id="geoSearchStatus" style="font-size:0.76rem;color:#94a3b8;margin-top:5px;"></div>
+        </div>
+
+        <div id="geoManualBox" class="field" style="display:none;">
+          <div class="row-2">
+            <div>
+              <label for="manualLat">Enlem (Lat)</label>
+              <input type="number" id="manualLat" value="37.7648" step="0.01" />
+            </div>
+            <div>
+              <label for="manualLon">Boylam (Lon)</label>
+              <input type="number" id="manualLon" value="38.2786" step="0.01" />
+            </div>
+          </div>
+        </div>
+
+        <div class="row-2 field">
+          <div>
+            <label for="uploadGridDim">Izgara (NxN)</label>
+            <input type="number" id="uploadGridDim" value="6" min="3" max="10" />
+          </div>
+          <div>
+            <label for="uploadMaxSamples">Maks. Örnek</label>
+            <input type="number" id="uploadMaxSamples" value="48" min="8" max="100" />
+          </div>
+        </div>
+      </div>
+
+      <h3>Eşik Değerleri</h3>
+      <div class="field">
+        <label><span>Müdahale Adayı Eşiği (P_i &gt;=)</span><strong id="lblProb">0.70</strong></label>
+        <input type="range" id="probThreshold" min="0.10" max="0.95" step="0.05" value="0.70" />
+      </div>
+      <div class="field">
+        <label><span>Düşük/Orta Yoğunluk Eşiği (ρ %)</span><strong id="lblLowRho">0.5%</strong></label>
+        <input type="range" id="lowRho" min="0.1" max="5.0" step="0.1" value="0.5" />
+      </div>
+      <div class="field">
+        <label><span>Kritik Bölge Yoğunluk Eşiği (ρ %)</span><strong id="lblCritRho">3.0%</strong></label>
+        <input type="range" id="critRho" min="1.0" max="25.0" step="0.5" value="3.0" />
+      </div>
+
+      <h3>Rota Seçenekleri</h3>
+      <label class="check-item"><input type="checkbox" id="chkMedium" /> Orta riskli (ikincil) binaları rotaya ekle (P &gt;= 0.45)</label>
+      <label class="check-item"><input type="checkbox" id="chkLow" /> Hasarsız / Düşük riskli binaları rotaya ekle</label>
+      <label class="check-item"><input type="checkbox" id="chkReturn" /> Başlangıç noktasına geri dön</label>
+      <div class="field" style="margin-top:10px;">
+        <label for="maxStops">Maksimum durak (0 = sınırsız)</label>
+        <input type="number" id="maxStops" value="0" min="0" max="200" />
+      </div>
+
+      <div class="note-box">
+        BİL 4112 Yapay Zeka — Prof. Dr. Sabri ERDEM<br/>
+        Nazife Boharalı · Yavuz Selim Aydın · Artun Alp Gökdağ
+      </div>
+    </aside>
+
+    <!-- ANA EKRAN -->
+    <main class="main">
+      <header class="top-header">
+        <h1>Afet Hasar Tespiti ve Arama-Kurtarma Karar Destek Sistemi</h1>
+        <div id="activeSourceCaption" class="subtitle">Aktif Veri Kaynağı: Hazır Deprem Senaryosu (Palu + Meksika)</div>
+      </header>
+
+      <!-- BÖLGE SEÇİCİ VE DURUM ŞERİDİ -->
+      <section class="region-bar">
+        <div class="field" style="margin:0;">
+          <label for="regionSelect">Odaklanılacak Afet Bölgesi</label>
+          <select id="regionSelect"></select>
+        </div>
+        <div id="regionBanner" class="region-banner"></div>
+      </section>
+
+      <!-- 4 DİNAMİK KPI KARTI -->
+      <section class="kpi-grid">
+        <div class="kpi-card" id="kpiCard1">
+          <div class="kpi-label">Seçili Bölge Alarm Seviyesi</div>
+          <div class="kpi-value" id="kpiVal1">-</div>
+          <div class="kpi-sub" id="kpiSub1">-</div>
+        </div>
+        <div class="kpi-card" style="border-top-color:#ef4444;">
+          <div class="kpi-label">Acil Müdahale Hedefi</div>
+          <div class="kpi-value" id="kpiVal2">-</div>
+          <div class="kpi-sub" id="kpiSub2">-</div>
+        </div>
+        <div class="kpi-card" style="border-top-color:#f59e0b;">
+          <div class="kpi-label">Bölgesel Hasar Yoğunluğu</div>
+          <div class="kpi-value" id="kpiVal3">-</div>
+          <div class="kpi-sub" id="kpiSub3">-</div>
+        </div>
+        <div class="kpi-card" style="border-top-color:#38bdf8;">
+          <div class="kpi-label">Rota Optimizasyon Kazanımı</div>
+          <div class="kpi-value" id="kpiVal4">-</div>
+          <div class="kpi-sub" id="kpiSub4">-</div>
+        </div>
+      </section>
+
+      <!-- SEKMELER -->
+      <nav class="tabs">
+        <button class="tab-btn active" data-tab="tabMaps">Harita ve Rota Analizi</button>
+        <button class="tab-btn" data-tab="tabScores">Risk Skorları ve Rota Detayları</button>
+        <button class="tab-btn" data-tab="tabQuality">Veri Kalitesi ve Ayıklama</button>
+        <button class="tab-btn" data-tab="tabModel">Model Performansı (MobileNetV2)</button>
+      </nav>
+
+      <!-- SEKME 1: 3 HARİTA + SÖZEL GÜZERGAH -->
+      <section id="tabMaps" class="tab-panel active">
+        <div id="liveBanner" class="note-box" style="display:none;margin-bottom:14px;"></div>
+        <div id="liveGalleryWrap" style="display:none;margin-bottom:16px;">
+          <h3 class="section-title" style="margin-top:4px;">Otomatik Etiketlenen Yüklenmiş Görseller</h3>
+          <div id="liveGallery" class="gallery-grid"></div>
+        </div>
+
+        <h3 class="section-title">1. Harita — Bölgesel Hasar ve Öncelik Dağılımı</h3>
+        <p id="map1Caption" class="section-caption"></p>
+        <div id="map1" class="map-container"></div>
+
+        <h3 class="section-title">2. Harita — Katmanlı Kurtarma Rotası (Öncelik Sıralı)</h3>
+        <p class="section-caption">Yalnızca aktif rota düğümleri | Kesintisiz, katman renkli güzergah (Katman 1 Mavi -&gt; Katman 2 Turuncu -&gt; Katman 3 Yeşil)</p>
+        <div id="map2" class="map-container"></div>
+
+        <h3 class="section-title">3. Harita — Optimize Edilmiş En Kısa Rota (Ağırlık ve Mesafe Bazlı)</h3>
+        <p class="section-caption">Tüm aktif düğümlerin risk ağırlığı (R_i) ve mesafesi (d_ij) birlikte değerlendirilerek Global Risk-NN + 2-opt &amp; Or-opt ile en kısa toplam mesafeli güzergah hesaplanır.</p>
+        <div class="compare-strip">
+          <div class="mini-stat">
+            <div class="lbl">2. Harita (Katmanlı Mesafe)</div>
+            <div class="val" id="cmpTiered">-</div>
+          </div>
+          <div class="mini-stat">
+            <div class="lbl">3. Harita (En Kısa Optimize Mesafe)</div>
+            <div class="val" id="cmpGlobal">-</div>
+            <div class="delta" id="cmpDiff">-</div>
+          </div>
+          <div class="mini-stat">
+            <div class="lbl">Global 2-opt / Or-opt Kazanımı</div>
+            <div class="val" id="cmpSaved">-</div>
+          </div>
+        </div>
+        <div id="map3" class="map-container"></div>
+
+        <h3 class="section-title">Optimize Edilmiş Rota Güzergahı</h3>
+        <div class="tabs" style="margin-bottom:10px;">
+          <button class="tab-btn active" data-it="global">3. Harita — En Kısa Optimize Güzergah</button>
+          <button class="tab-btn" data-it="tiered">2. Harita — Katmanlı Öncelik Güzergahı</button>
+        </div>
+        <div id="itineraryBox" class="itinerary-box"></div>
+        <div class="action-row">
+          <button id="btnDownloadTxt" class="btn btn-primary" type="button">Güzergah Raporunu İndir (.txt)</button>
+          <button id="btnCopyTxt" class="btn" type="button">Güzergah Metnini Kopyala</button>
+          <span id="copyStatus" style="font-size:0.8rem;color:#4ade80;align-self:center;"></span>
+        </div>
+      </section>
+
+      <!-- SEKME 2: RİSK SKORLARI VE DURAK TABLOSU -->
+      <section id="tabScores" class="tab-panel">
+        <h3 class="section-title">Ziyaret Edilen Durak Sırası (3. Harita — En Kısa Optimize)</h3>
+        <div class="table-wrap" style="margin-bottom:20px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Sıra</th><th>Katman</th><th>Bina ID</th><th>X</th><th>Y</th><th>P_i</th><th>R_i</th><th>Adım Mesafesi</th><th>Toplam Mesafe</th>
+              </tr>
+            </thead>
+            <tbody id="stopsTableBody"></tbody>
+          </table>
+        </div>
+
+        <h3 class="section-title">Bina Bazlı Risk Skorları Tablosu</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Öncelik</th><th>Bina ID</th><th>Bölge</th><th>Alarm</th><th>P_i</th><th>A_i</th><th>R_i</th><th>Müdahale Adayı</th><th>Alan (px²)</th>
+              </tr>
+            </thead>
+            <tbody id="riskTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SEKME 3: VERİ KALİTESİ -->
+      <section id="tabQuality" class="tab-panel">
+        <h3 class="section-title">xBD Veri Kalitesi ve Filtreleme Özeti (filtering_stats.json)</h3>
+        <div class="kpi-grid" id="qualityKpis"></div>
+        <div id="qualityBars" style="margin-top:14px;"></div>
+      </section>
+
+      <!-- SEKME 4: MODEL PERFORMANSI -->
+      <section id="tabModel" class="tab-panel">
+        <h3 class="section-title">MobileNetV2 Test Seti Değerlendirme Metrikleri (evaluation_report.json)</h3>
+        <div class="kpi-grid" id="modelKpis"></div>
+        <div class="cm-grid">
+          <div>
+            <img src="assets/confusion_matrix.png" alt="MobileNetV2 Confusion Matrix" class="cm-img" />
+          </div>
+          <div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Sınıf / Özet</th><th>Precision</th><th>Recall</th><th>F1-Score</th><th>Support</th></tr>
+                </thead>
+                <tbody id="clsReportBody"></tbody>
+              </table>
+            </div>
+            <div class="note-box" style="margin-top:12px;">
+              Eğitim seti: 51 örnek · Doğrulama: 11 örnek · Test: 12 dengeli örnek (6 Hasarlı, 6 Hasarsız).
+              xBD test arşivinde 50 px+ kalite filtresini geçen 37 hasarlı bina ile eğitilmiştir.
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

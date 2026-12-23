@@ -99,6 +99,9 @@ def load_default_dataset(mod_app: ModuleType) -> Tuple[pd.DataFrame, str]:
     meta_df = read_csv_if_exists(meta_path)
     if meta_df is not None and not meta_df.empty:
         df = meta_df.copy()
+        # 65 ayrı xBD sahnesi yerine afet bölgesi bazında (Palu ve Meksika) tekilleştir
+        if "disaster_name" in df.columns:
+            df["scene_id"] = df["disaster_name"].astype(str)
         if "damage_prob" not in df.columns and "label" in df.columns:
             rng = np.random.default_rng(42)
             labels = pd.to_numeric(df["label"], errors="coerce").fillna(0).astype(int).to_numpy()
@@ -965,10 +968,7 @@ def main() -> None:
         "Hasarsız / Düşük riskli binaları da rotaya ekle", value=False
     )
     return_to_depot = st.sidebar.checkbox("Başlangıç noktasına geri dön", value=False)
-    max_stops_val = int(
-        st.sidebar.number_input("Maksimum durak (0 = sınırsız)", min_value=0, max_value=500, value=0)
-    )
-    max_stops = max_stops_val if max_stops_val > 0 else None
+    max_stops = None
 
     # -------------------------------------------------------------------------
     # CANLI HESAPLAMA (Katman 1-2 Canlı Yükleme + Katman 3 + Katman 4)

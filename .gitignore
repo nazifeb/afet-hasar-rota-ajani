@@ -6,6 +6,15 @@ models/*
 !data/**/.gitkeep
 !models/.gitkeep
 
+# Gerçek Palu + Meksika xBD işlenmiş özet ve değerlendirme çıktıları (~1.6 MB)
+!data/processed/cropped/
+data/processed/cropped/*
+!data/processed/cropped/buildings_metadata.csv
+!data/processed/filtering_stats.json
+!data/processed/review_damaged_grid.png
+!data/outputs/evaluation_report.json
+!data/outputs/confusion_matrix.png
+
 # Python ve ortam dosyaları
 __pycache__/
 *.py[cod]

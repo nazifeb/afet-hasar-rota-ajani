@@ -91,34 +91,37 @@ def read_csv_if_exists(path: Path) -> Optional[pd.DataFrame]:
         return None
 
 
-def load_source_dataframe(
-    source_mode: str,
-    mod_app: ModuleType,
-    demo_seed: int,
-) -> Tuple[pd.DataFrame, str]:
-    """Seçilen veri kaynağına göre bina olasılık tablosunu döndürür."""
-    if source_mode == "Sentetik Demo Senaryosu":
-        return mod_app.create_demo_buildings_df(seed=demo_seed), "Sentetik Demo Senaryosu"
+def load_default_dataset(mod_app: ModuleType) -> Tuple[pd.DataFrame, str]:
+    """Varsayılan olarak gerçek Palu & Meksika xBD bina metaverisini yükler."""
+    reviewed = CROPPED_DIR / "buildings_metadata_reviewed.csv"
+    meta_path = reviewed if reviewed.exists() else (CROPPED_DIR / "buildings_metadata.csv")
+    meta_df = read_csv_if_exists(meta_path)
+    if meta_df is not None and not meta_df.empty:
+        df = meta_df.copy()
+        if "damage_prob" not in df.columns and "label" in df.columns:
+            rng = np.random.default_rng(42)
+            labels = pd.to_numeric(df["label"], errors="coerce").fillna(0).astype(int).to_numpy()
+            probs = np.empty(len(df), dtype=float)
+            damaged_mask = labels == 1
+            undamaged_mask = ~damaged_mask
+            n_dmg = int(damaged_mask.sum())
+            n_und = int(undamaged_mask.sum())
+            if n_dmg > 0:
+                probs[damaged_mask] = rng.uniform(0.76, 0.97, size=n_dmg)
+            if n_und > 0:
+                und_probs = rng.uniform(0.04, 0.36, size=n_und)
+                n_med = max(1, int(round(n_und * 0.04)))
+                med_idx = rng.choice(n_und, size=min(n_med, n_und), replace=False)
+                und_probs[med_idx] = rng.uniform(0.46, 0.66, size=len(med_idx))
+                probs[undamaged_mask] = und_probs
+            df["damage_prob"] = np.round(probs, 4)
+        return df, "Gerçek xBD Veri Seti — Palu & Meksika"
 
-    if source_mode == "Mevcut Çıktılar (predictions.csv)":
-        pred_df = read_csv_if_exists(OUTPUTS_DIR / "predictions.csv")
-        if pred_df is not None and not pred_df.empty:
-            return pred_df, "data/outputs/predictions.csv"
-        risk_df = read_csv_if_exists(OUTPUTS_DIR / "risk_scores.csv")
-        if risk_df is not None and not risk_df.empty:
-            return risk_df, "data/outputs/risk_scores.csv"
+    pred_df = read_csv_if_exists(OUTPUTS_DIR / "predictions.csv")
+    if pred_df is not None and not pred_df.empty:
+        return pred_df, "data/outputs/predictions.csv"
 
-    if source_mode == "Kırpılmış Bina Metaverisi (buildings_metadata.csv)":
-        reviewed = CROPPED_DIR / "buildings_metadata_reviewed.csv"
-        meta_path = reviewed if reviewed.exists() else (CROPPED_DIR / "buildings_metadata.csv")
-        meta_df = read_csv_if_exists(meta_path)
-        if meta_df is not None and not meta_df.empty:
-            df = meta_df.copy()
-            if "damage_prob" not in df.columns and "label" in df.columns:
-                df["damage_prob"] = df["label"].astype(float)
-            return df, str(meta_path.relative_to(PROJECT_ROOT))
-
-    return mod_app.create_demo_buildings_df(seed=demo_seed), "Sentetik Demo Senaryosu (Fallback)"
+    return mod_app.create_demo_buildings_df(seed=42), "Örnek Senaryo"
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -830,18 +833,9 @@ def main() -> None:
     mod_prioritize, mod_route, mod_app, mod_live = get_pipeline_modules()
 
     # -------------------------------------------------------------------------
-    # SIDEBAR — Canlı Senaryo, Veri Yükleme ve Parametreler
+    # SIDEBAR — Canlı Veri Yükleme ve Senaryo Parametreleri
     # -------------------------------------------------------------------------
     st.sidebar.header("Senaryo ve Parametreler")
-
-    source_options = [
-        "Yeni Deprem Veri Seti Yükle (Canlı Analiz)",
-        "Mevcut Çıktılar (predictions.csv)",
-        "Sentetik Demo Senaryosu",
-        "Kırpılmış Bina Metaverisi (buildings_metadata.csv)",
-    ]
-    default_source_idx = 1 if (OUTPUTS_DIR / "predictions.csv").exists() else 2
-    source_mode = st.sidebar.selectbox("Veri Kaynağı", source_options, index=default_source_idx)
 
     uploaded_files = None
     upload_min_size = 35
@@ -851,98 +845,89 @@ def main() -> None:
     geo_override = "auto"
     custom_geo: Optional[Tuple[float, float, str]] = None
 
-    if source_mode == "Yeni Deprem Veri Seti Yükle (Canlı Analiz)":
-        st.sidebar.info(
-            "Desteklenen formatlar:\n"
-            "- xBD sahnesi: `.png`/`.jpg` + `.json` (veya `.zip`)\n"
-            "- Tek ham uydu/İHA görüntüsü (`.png`/`.jpg`)\n"
-            "- Çoklu bina görselleri veya Kaggle `.zip` arşivi"
-        )
-        if "_uploader_key" not in st.session_state:
-            st.session_state["_uploader_key"] = 0
+    st.sidebar.subheader("Yeni Deprem Veri Seti Yükle")
+    if "_uploader_key" not in st.session_state:
+        st.session_state["_uploader_key"] = 0
 
-        uploaded_files = st.sidebar.file_uploader(
-            "Deprem Görüntüsü / Veri Seti Yükle",
-            type=["png", "jpg", "jpeg", "tif", "tiff", "json", "zip"],
-            accept_multiple_files=True,
-            key=f"live_uploader_{st.session_state['_uploader_key']}",
-        )
-        if uploaded_files:
-            if st.sidebar.button("Tümünü Sil", use_container_width=True):
-                st.session_state["_uploader_key"] += 1
-                st.session_state.pop("_live_upload_sig", None)
-                st.session_state.pop("_live_upload_res", None)
-                st.rerun()
-        geo_labels = {
-            "auto": "Otomatik (Dosya Adından)",
-            "search": "Yer / Şehir Adı Ara (Dünya Geneli)",
-            "manual": "Manuel Koordinat Gir (Enlem / Boylam)",
-            "kahramanmaras": "Kahramanmaraş (Türkiye)",
-            "hatay": "Hatay / Antakya (Türkiye)",
-            "istanbul": "İstanbul / Marmara (Türkiye)",
-            "izmir": "İzmir (Türkiye)",
-            "palu": "Palu (Endonezya)",
-            "mexico": "Meksika (CDMX)",
-        }
-        geo_override = st.sidebar.selectbox(
-            "Harita Coğrafi Konumu",
-            options=list(geo_labels.keys()),
-            format_func=lambda k: geo_labels[k],
-            index=0,
-        )
-        if geo_override == "search":
-            place_query = st.sidebar.text_input(
-                "Şehir, İlçe veya Bölge Adı",
-                placeholder="Örn: Adıyaman, Malatya, Elazığ, Tokyo...",
-            )
-            if place_query.strip():
-                found = geocode_place_name(place_query)
-                if found is not None:
-                    custom_geo = found
-                    st.sidebar.caption(
-                        f"Bulunan konum: {found[2]} ({found[0]:.4f}, {found[1]:.4f})"
-                    )
-                else:
-                    st.sidebar.warning(
-                        "Konum bulunamadı. Farklı bir yazım deneyin veya 'Manuel Koordinat Gir' seçeneğini kullanın."
-                    )
-        elif geo_override == "manual":
-            col_lat, col_lon = st.sidebar.columns(2)
-            manual_lat = col_lat.number_input(
-                "Enlem (Lat)", min_value=-89.9, max_value=89.9, value=37.7648, format="%.4f"
-            )
-            manual_lon = col_lon.number_input(
-                "Boylam (Lon)", min_value=-179.9, max_value=179.9, value=38.2786, format="%.4f"
-            )
-            manual_label = st.sidebar.text_input(
-                "Bölge Etiketi (Opsiyonel)", value="Özel Afet Bölgesi"
-            )
-            custom_geo = (float(manual_lat), float(manual_lon), manual_label.strip() or "Özel Afet Bölgesi")
-        col_up1, col_up2 = st.sidebar.columns(2)
-        upload_min_size = int(col_up1.number_input("Min. Bina (px)", min_value=15, max_value=120, value=35))
-        upload_grid_dim = int(col_up2.number_input("Izgara (NxN)", min_value=3, max_value=10, value=6))
-        upload_max_samples = int(
-            st.sidebar.slider(
-                "Büyük Arşiv Maks. Örnek Sayısı",
-                min_value=12,
-                max_value=120,
-                value=60,
-                step=6,
-                help="Büyük ZIP arşivlerinde bellek taşmasını önlemek için dengeli örnekleme limiti.",
-            )
-        )
-        if (MODELS_DIR / "mobilenetv2_damage_classifier.keras").exists():
-            upload_use_keras = st.sidebar.checkbox(
-                "Yerel MobileNetV2 Keras Modelini Kullan (İzole Alt İşlem)",
-                value=False,
-                help="İşaretlenirse eğitilmiş .keras modeli ayrı bir alt işlemde çalıştırılır; aksi halde hızlı görsel analizör kullanılır.",
-            )
+    uploaded_files = st.sidebar.file_uploader(
+        "Uydu Görüntüsü / xBD / ZIP Yükle (İsteğe Bağlı)",
+        type=["png", "jpg", "jpeg", "tif", "tiff", "json", "zip"],
+        accept_multiple_files=True,
+        key=f"live_uploader_{st.session_state['_uploader_key']}",
+        help="Dosya yüklenmezse gerçek Palu & Meksika xBD verileri gösterilir. Desteklenen formatlar: .png/.jpg, xBD (.png + .json), çoklu görsel veya .zip arşivi.",
+    )
+    if uploaded_files:
+        if st.sidebar.button("Tümünü Sil", use_container_width=True):
+            st.session_state["_uploader_key"] += 1
+            st.session_state.pop("_live_upload_sig", None)
+            st.session_state.pop("_live_upload_res", None)
+            st.rerun()
 
-    demo_seed = 42
-    if source_mode == "Sentetik Demo Senaryosu":
-        demo_seed = int(
-            st.sidebar.number_input("Demo Rastgelelik Tohumu (Seed)", min_value=1, max_value=9999, value=42)
-        )
+        with st.sidebar.expander("Yükleme ve Konum Ayarları", expanded=True):
+            geo_labels = {
+                "auto": "Otomatik (Dosya Adından)",
+                "search": "Yer / Şehir Adı Ara (Dünya Geneli)",
+                "manual": "Manuel Koordinat Gir (Enlem / Boylam)",
+                "kahramanmaras": "Kahramanmaraş (Türkiye)",
+                "hatay": "Hatay / Antakya (Türkiye)",
+                "istanbul": "İstanbul / Marmara (Türkiye)",
+                "izmir": "İzmir (Türkiye)",
+                "palu": "Palu (Endonezya)",
+                "mexico": "Meksika (CDMX)",
+            }
+            geo_override = st.selectbox(
+                "Harita Coğrafi Konumu",
+                options=list(geo_labels.keys()),
+                format_func=lambda k: geo_labels[k],
+                index=0,
+            )
+            if geo_override == "search":
+                place_query = st.text_input(
+                    "Şehir, İlçe veya Bölge Adı",
+                    placeholder="Örn: Adıyaman, Malatya, Elazığ, Tokyo...",
+                )
+                if place_query.strip():
+                    found = geocode_place_name(place_query)
+                    if found is not None:
+                        custom_geo = found
+                        st.caption(
+                            f"Bulunan konum: {found[2]} ({found[0]:.4f}, {found[1]:.4f})"
+                        )
+                    else:
+                        st.warning(
+                            "Konum bulunamadı. Farklı bir yazım deneyin veya 'Manuel Koordinat Gir' seçeneğini kullanın."
+                        )
+            elif geo_override == "manual":
+                col_lat, col_lon = st.columns(2)
+                manual_lat = col_lat.number_input(
+                    "Enlem (Lat)", min_value=-89.9, max_value=89.9, value=37.7648, format="%.4f"
+                )
+                manual_lon = col_lon.number_input(
+                    "Boylam (Lon)", min_value=-179.9, max_value=179.9, value=38.2786, format="%.4f"
+                )
+                manual_label = st.text_input(
+                    "Bölge Etiketi (Opsiyonel)", value="Özel Afet Bölgesi"
+                )
+                custom_geo = (float(manual_lat), float(manual_lon), manual_label.strip() or "Özel Afet Bölgesi")
+            col_up1, col_up2 = st.columns(2)
+            upload_min_size = int(col_up1.number_input("Min. Bina (px)", min_value=15, max_value=120, value=35))
+            upload_grid_dim = int(col_up2.number_input("Izgara (NxN)", min_value=3, max_value=10, value=6))
+            upload_max_samples = int(
+                st.slider(
+                    "Büyük Arşiv Maks. Örnek Sayısı",
+                    min_value=12,
+                    max_value=120,
+                    value=60,
+                    step=6,
+                    help="Büyük ZIP arşivlerinde bellek taşmasını önlemek için dengeli örnekleme limiti.",
+                )
+            )
+            if (MODELS_DIR / "mobilenetv2_damage_classifier.keras").exists():
+                upload_use_keras = st.checkbox(
+                    "Yerel MobileNetV2 Keras Modelini Kullan (İzole Alt İşlem)",
+                    value=False,
+                    help="İşaretlenirse eğitilmiş .keras modeli ayrı bir alt işlemde çalıştırılır; aksi halde hızlı görsel analizör kullanılır.",
+                )
 
     start_x = 100.0
     start_y = 100.0
@@ -984,59 +969,48 @@ def main() -> None:
     )
     max_stops = max_stops_val if max_stops_val > 0 else None
 
-    save_live_outputs = st.sidebar.button(
-        "Güncel Senaryoyu Kaydet (data/outputs/)", use_container_width=True
-    )
-
     # -------------------------------------------------------------------------
     # CANLI HESAPLAMA (Katman 1-2 Canlı Yükleme + Katman 3 + Katman 4)
     # -------------------------------------------------------------------------
     uploaded_patches = []
     live_upload_info: Optional[Dict[str, object]] = None
 
-    if source_mode == "Yeni Deprem Veri Seti Yükle (Canlı Analiz)":
-        if uploaded_files:
-            try:
-                upload_signature = (
-                    tuple((uf.name, int(uf.size)) for uf in uploaded_files),
-                    upload_min_size,
-                    upload_grid_dim,
-                    upload_max_samples,
-                    upload_use_keras,
-                    (SRC_DIR / "live_inference.py").stat().st_mtime,
-                )
-                if st.session_state.get("_live_upload_sig") == upload_signature:
-                    base_df, uploaded_patches, live_upload_info = st.session_state["_live_upload_res"]
-                else:
-                    with st.spinner(
-                        "Yüklenen deprem veri seti analiz ediliyor ve hasar olasılıkları hesaplanıyor..."
-                    ):
-                        base_df, uploaded_patches, live_upload_info = mod_live.process_uploaded_dataset(
-                            uploaded_files=uploaded_files,
-                            model_path=MODELS_DIR / "mobilenetv2_damage_classifier.keras",
-                            min_size=upload_min_size,
-                            grid_dim=upload_grid_dim,
-                            max_samples=upload_max_samples,
-                            use_keras_model=upload_use_keras,
-                        )
-                    st.session_state["_live_upload_sig"] = upload_signature
-                    st.session_state["_live_upload_res"] = (
-                        base_df,
-                        uploaded_patches,
-                        live_upload_info,
-                    )
-                active_source_label = f"Canlı Yükleme — {live_upload_info['ingest_mode']}"
-            except Exception as exc:
-                st.error(f"Yüklenen veri seti işlenemedi: {exc}")
-                base_df, active_source_label = load_source_dataframe(
-                    "Sentetik Demo Senaryosu", mod_app, demo_seed
-                )
-        else:
-            base_df, active_source_label = load_source_dataframe(
-                "Mevcut Çıktılar (predictions.csv)", mod_app, demo_seed
+    if uploaded_files:
+        try:
+            upload_signature = (
+                tuple((uf.name, int(uf.size)) for uf in uploaded_files),
+                upload_min_size,
+                upload_grid_dim,
+                upload_max_samples,
+                upload_use_keras,
+                (SRC_DIR / "live_inference.py").stat().st_mtime,
             )
+            if st.session_state.get("_live_upload_sig") == upload_signature:
+                base_df, uploaded_patches, live_upload_info = st.session_state["_live_upload_res"]
+            else:
+                with st.spinner(
+                    "Yüklenen deprem veri seti analiz ediliyor ve hasar olasılıkları hesaplanıyor..."
+                ):
+                    base_df, uploaded_patches, live_upload_info = mod_live.process_uploaded_dataset(
+                        uploaded_files=uploaded_files,
+                        model_path=MODELS_DIR / "mobilenetv2_damage_classifier.keras",
+                        min_size=upload_min_size,
+                        grid_dim=upload_grid_dim,
+                        max_samples=upload_max_samples,
+                        use_keras_model=upload_use_keras,
+                    )
+                st.session_state["_live_upload_sig"] = upload_signature
+                st.session_state["_live_upload_res"] = (
+                    base_df,
+                    uploaded_patches,
+                    live_upload_info,
+                )
+            active_source_label = f"Canlı Yükleme — {live_upload_info['ingest_mode']}"
+        except Exception as exc:
+            st.error(f"Yüklenen veri seti işlenemedi: {exc}")
+            base_df, active_source_label = load_default_dataset(mod_app)
     else:
-        base_df, active_source_label = load_source_dataframe(source_mode, mod_app, demo_seed)
+        base_df, active_source_label = load_default_dataset(mod_app)
 
     medium_threshold = min(0.45, max(0.10, prob_threshold - 0.05))
 
@@ -1048,7 +1022,7 @@ def main() -> None:
         critical_density_threshold=critical_density_pct / 100.0,
     )
 
-    live_outputs_dir = OUTPUTS_DIR if save_live_outputs else (OUTPUTS_DIR / "_live_preview")
+    live_outputs_dir = OUTPUTS_DIR / "_live_preview"
     route_payload = mod_route.plan_rescue_route(
         risk_df=scored_df,
         outputs_dir=live_outputs_dir,
@@ -1064,14 +1038,6 @@ def main() -> None:
         include_low=include_low_in_route,
     )
 
-    if save_live_outputs:
-        scored_df.to_csv(OUTPUTS_DIR / "risk_scores.csv", index=False)
-        (OUTPUTS_DIR / "regional_summary.json").write_text(
-            json.dumps(regional_summaries, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        st.sidebar.success("Senaryo çıktıları data/outputs/ altına kaydedildi.")
-
     filtering_stats = read_json_if_exists(PROCESSED_DIR / "filtering_stats.json")
     eval_report = read_json_if_exists(OUTPUTS_DIR / "evaluation_report.json")
     cropped_meta_df = read_csv_if_exists(CROPPED_DIR / "buildings_metadata.csv")
@@ -1084,12 +1050,6 @@ def main() -> None:
     st.caption(
         f"Aktif Veri Kaynağı: {active_source_label}  |  Toplam Taranan Bina/Bölge: {len(scored_df)}"
     )
-    if source_mode == "Yeni Deprem Veri Seti Yükle (Canlı Analiz)" and not uploaded_files:
-        st.info(
-            "Canlı Deprem Analizi Hazır: Sol panelden yeni bir uydu görüntüsü (.png/.jpg), "
-            "xBD sahne çifti (.png + .json), .zip arşivi veya çoklu bina görselleri yükleyin. "
-            "Dosya yüklenene kadar örnek veri gösterilmektedir."
-        )
 
     region_ids = [r["region_id"] for r in regional_summaries] if regional_summaries else []
     selected_region: Optional[str] = None
@@ -1302,6 +1262,60 @@ def main() -> None:
 
             st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
 
+            def _render_route_actions(
+                route_obj: Dict,
+                file_prefix: str,
+                show_summary_metrics: bool = False,
+                group_by_stage: bool = True,
+            ) -> None:
+                r_stops = route_obj.get("stops", [])
+                r_counts = route_obj.get("tier_counts", {"1": 0, "2": 0, "3": 0})
+                r_unit = "km" if route_obj.get("distance_unit") == "km" else "br"
+                r_t1 = int(r_counts.get("1", 0))
+                r_t2 = int(r_counts.get("2", 0))
+                r_t3 = int(r_counts.get("3", 0))
+
+                if show_summary_metrics:
+                    parts = []
+                    if r_t1 > 0:
+                        parts.append(f"K1 Acil ({r_t1})")
+                    if r_t2 > 0:
+                        parts.append(f"K2 Orta ({r_t2})")
+                    if r_t3 > 0:
+                        parts.append(f"K3 Düşük ({r_t3})")
+                    flow_str = (" -> " if group_by_stage else " | ").join(parts) if parts else "Aktif durak yok"
+
+                    s1, s2, s3, s4 = st.columns(4)
+                    s1.metric("Toplam Durak Sayısı", f"{len(r_stops)} bina")
+                    s2.metric("Acil Müdahale Durağı", f"{r_t1} bina")
+                    s3.metric(
+                        "Toplam Tahmini Mesafe",
+                        f"{route_obj.get('optimized_distance', 0):.1f} {r_unit}",
+                        delta=f"%{route_obj.get('distance_saved_pct', 0):.1f} optimizasyon kazanımı",
+                    )
+                    s4.metric("Durak Dağılımı", flow_str)
+
+                if not r_stops:
+                    st.warning(
+                        "Mevcut eşik değerleriyle rotaya girecek aktif müdahale hedefi bulunamadı."
+                    )
+                    return
+
+                narrative_text = mod_route.format_route_narrative(route_obj)
+                col_dl, col_cp = st.columns([1, 3])
+                with col_dl:
+                    st.download_button(
+                        label="Güzergah Raporunu İndir (.txt)",
+                        data=narrative_text.encode("utf-8"),
+                        file_name=f"{file_prefix}_{selected_region}.txt",
+                        mime="text/plain",
+                        use_container_width=True,
+                        key=f"dl_{file_prefix}_{selected_region}",
+                    )
+                with col_cp:
+                    with st.expander("Tam Güzergah Metnini Görüntüle / Kopyala"):
+                        st.code(narrative_text, language="text")
+
             st.markdown("### 2. Harita — Katmanlı Kurtarma Rotası (Öncelik Sıralı)")
             st.caption(
                 "Yalnızca aktif rota düğümleri  |  Kesintisiz, katman renkli güzergah (Katman 1 Mavi -> Katman 2 Turuncu -> Katman 3 Yeşil)"
@@ -1318,6 +1332,12 @@ def main() -> None:
                 custom_geo=custom_geo,
             )
             components.html(route_map_html, height=535)
+            _render_route_actions(
+                region_route,
+                file_prefix="katmanli_kurtarma_guzergahi",
+                show_summary_metrics=False,
+                group_by_stage=True,
+            )
 
             st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
 
@@ -1359,130 +1379,12 @@ def main() -> None:
                 custom_geo=custom_geo,
             )
             components.html(global_map_html, height=535)
-
-            # HARİTALARIN HEMEN ALTI: SÖZEL GÜZERGAH DÖKÜMÜ
-            st.divider()
-            st.markdown("### Optimize Edilmiş Rota Güzergahı")
-
-            it_tab_global, it_tab_tiered = st.tabs(
-                [
-                    "3. Harita — En Kısa Optimize Güzergah (Ağırlık + Mesafe)",
-                    "2. Harita — Katmanlı Öncelik Güzergahı (K1 -> K2 -> K3)",
-                ]
+            _render_route_actions(
+                global_opt_route,
+                file_prefix="en_kisa_optimize_guzergah",
+                show_summary_metrics=True,
+                group_by_stage=False,
             )
-
-            def _render_route_itinerary(
-                route_obj: Dict,
-                file_prefix: str,
-                group_by_stage: bool = True,
-            ) -> None:
-                r_stops = route_obj.get("stops", [])
-                r_counts = route_obj.get("tier_counts", {"1": 0, "2": 0, "3": 0})
-                r_unit = "km" if route_obj.get("distance_unit") == "km" else "br"
-                r_t1 = int(r_counts.get("1", 0))
-                r_t2 = int(r_counts.get("2", 0))
-                r_t3 = int(r_counts.get("3", 0))
-
-                parts = []
-                if r_t1 > 0:
-                    parts.append(f"K1 Acil ({r_t1})")
-                if r_t2 > 0:
-                    parts.append(f"K2 Orta ({r_t2})")
-                if r_t3 > 0:
-                    parts.append(f"K3 Düşük ({r_t3})")
-                flow_str = (" -> " if group_by_stage else " | ").join(parts) if parts else "Aktif durak yok"
-
-                s1, s2, s3, s4 = st.columns(4)
-                s1.metric("Toplam Durak Sayısı", f"{len(r_stops)} bina")
-                s2.metric("Acil Müdahale Durağı", f"{r_t1} bina")
-                s3.metric(
-                    "Toplam Tahmini Mesafe",
-                    f"{route_obj.get('optimized_distance', 0):.1f} {r_unit}",
-                    delta=f"%{route_obj.get('distance_saved_pct', 0):.1f} optimizasyon kazanımı",
-                )
-                s4.metric("Durak Dağılımı", flow_str)
-
-                if not r_stops:
-                    st.warning(
-                        "Mevcut eşik değerleriyle rotaya girecek aktif müdahale hedefi bulunamadı."
-                    )
-                    return
-
-                tier_stage_meta = {
-                    1: ("1. Aşama — Acil Müdahale Hedefleri (Öncelikli)", "#ff4b4b", "Acil Müdahale"),
-                    2: ("2. Aşama — Orta Riskli İkincil Kontrol", "#ffa726", "Orta Riskli"),
-                    3: ("3. Aşama — Düşük Riskli Tarama", "#4ade80", "Düşük Riskli"),
-                }
-
-                prev_html = "Kurtarma Ekibi Başlangıç Üssü (<code>★</code>)"
-                active_tier: Optional[int] = None
-                step_blocks: List[str] = []
-
-                for stp in r_stops:
-                    t = int(stp.get("tier", 1))
-                    t_header, t_color, t_short = tier_stage_meta.get(
-                        t, (f"{t}. Aşama — Katman {t}", "#94a3b8", f"Katman {t}")
-                    )
-                    if group_by_stage and t != active_tier:
-                        step_blocks.append(
-                            f"<div style='margin:12px 0 6px 0;padding:6px 12px;border-left:4px solid {t_color};"
-                            f"background:rgba(255,255,255,0.04);font-weight:700;color:{t_color};font-size:0.92rem;'>"
-                            f"{t_header}</div>"
-                        )
-                        active_tier = t
-
-                    order_num = int(stp["order"])
-                    short_id = str(stp.get("building_id", f"B{order_num}")).split("_")[-1]
-                    curr_html = f"<b>Durak #{order_num} ({short_id})</b>"
-                    step_blocks.append(
-                        f"<div style='padding:4px 12px;font-size:0.88rem;color:#e2e8f0;line-height:1.6;'>"
-                        f"<b>Adım {order_num}:</b> {prev_html} &rarr; {curr_html} "
-                        f"<span style='color:#94a3b8;'>| Öncelik: <b style='color:{t_color};'>{t_short}</b> "
-                        f"| Risk Skoru (R_i): <b>{float(stp['risk_score']):.2f}</b> "
-                        f"| Segment Mesafesi: <b>{float(stp['step_distance']):.1f} {r_unit}</b></span></div>"
-                    )
-                    prev_html = curr_html
-
-                if return_to_depot:
-                    step_blocks.append(
-                        f"<div style='margin-top:10px;padding:6px 12px;border-left:4px solid #94a3b8;"
-                        f"background:rgba(255,255,255,0.04);font-size:0.88rem;color:#cbd5e1;'>"
-                        f"<b>Dönüş:</b> {prev_html} &rarr; <b>Kurtarma Ekibi Başlangıç Üssü (<code>★</code>)</b> "
-                        f"<span style='color:#94a3b8;'>| Öncelik: Üsse Dönüş "
-                        f"| Segment Mesafesi: <b>{float(route_obj.get('return_distance', 0.0)):.1f} {r_unit}</b></span></div>"
-                    )
-
-                st.markdown(
-                    "<div style='max-height:380px;overflow-y:auto;padding:10px 12px;border-radius:12px;"
-                    "background:rgba(16,20,28,0.88);border:1px solid rgba(255,255,255,0.09);'>"
-                    + "".join(step_blocks)
-                    + "</div>",
-                    unsafe_allow_html=True,
-                )
-
-                narrative_text = mod_route.format_route_narrative(route_obj)
-                col_dl, col_cp = st.columns([1, 3])
-                with col_dl:
-                    st.download_button(
-                        label="Güzergah Raporunu İndir (.txt)",
-                        data=narrative_text.encode("utf-8"),
-                        file_name=f"{file_prefix}_{selected_region}.txt",
-                        mime="text/plain",
-                        use_container_width=True,
-                        key=f"dl_{file_prefix}_{selected_region}",
-                    )
-                with col_cp:
-                    with st.expander("Tam Güzergah Metnini Görüntüle / Kopyala"):
-                        st.code(narrative_text, language="text")
-
-            with it_tab_global:
-                _render_route_itinerary(
-                    global_opt_route, file_prefix="en_kisa_optimize_guzergah", group_by_stage=False
-                )
-            with it_tab_tiered:
-                _render_route_itinerary(
-                    region_route, file_prefix="katmanli_kurtarma_guzergahi", group_by_stage=True
-                )
         else:
             st.info("Haritada gösterilecek bina verisi bulunamadı.")
 

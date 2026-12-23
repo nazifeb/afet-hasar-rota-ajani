@@ -158,8 +158,10 @@ def two_opt_improve(
     """2-opt yerel arama ile başlangıç düğümü (indeks 0) sabit kalarak katman içi mesafeyi kısaltır."""
     best = list(route)
     n = len(best)
-    if n < 4:
+    if n < 4 or n > 250:
         return best
+    if n > 100:
+        max_iterations = min(max_iterations, 25)
 
     best_dist = tour_distance(best, dist_matrix, return_to_depot=return_to_depot)
     improved = True
@@ -528,6 +530,7 @@ def plan_rescue_route(
     medium_threshold: float = 0.45,
     include_medium: bool = False,
     include_low: bool = False,
+    save_plot: bool = True,
 ) -> Dict:
     """Katmanlı (Tier 1 -> Tier 2 -> Tier 3) kurtarma rotasını oluşturur, JSON ve PNG kaydeder."""
     depot = (float(start_x), float(start_y))
@@ -564,16 +567,17 @@ def plan_rescue_route(
         }
         with route_json_path.open("w", encoding="utf-8") as f:
             json.dump(empty_result, f, indent=2, ensure_ascii=False)
-        plot_rescue_route(
-            all_buildings_df=risk_df,
-            stops=[],
-            depot=depot,
-            output_path=route_map_path,
-            initial_distance=0.0,
-            optimized_distance=0.0,
-            distance_unit=distance_unit,
-            return_to_depot=return_to_depot,
-        )
+        if save_plot:
+            plot_rescue_route(
+                all_buildings_df=risk_df,
+                stops=[],
+                depot=depot,
+                output_path=route_map_path,
+                initial_distance=0.0,
+                optimized_distance=0.0,
+                distance_unit=distance_unit,
+                return_to_depot=return_to_depot,
+            )
         logger.warning("Aktif müdahale adayı bulunamadığı için boş rota üretildi.")
         return empty_result
 
@@ -685,16 +689,17 @@ def plan_rescue_route(
     with route_json_path.open("w", encoding="utf-8") as f:
         json.dump(route_payload, f, indent=2, ensure_ascii=False)
 
-    plot_rescue_route(
-        all_buildings_df=risk_df,
-        stops=stops,
-        depot=depot,
-        output_path=route_map_path,
-        initial_distance=total_initial_dist,
-        optimized_distance=total_opt_dist,
-        distance_unit=distance_unit,
-        return_to_depot=return_to_depot,
-    )
+    if save_plot:
+        plot_rescue_route(
+            all_buildings_df=risk_df,
+            stops=stops,
+            depot=depot,
+            output_path=route_map_path,
+            initial_distance=total_initial_dist,
+            optimized_distance=total_opt_dist,
+            distance_unit=distance_unit,
+            return_to_depot=return_to_depot,
+        )
 
     logger.info(
         "Katmanlı rota planlama tamamlandı: %d durak (K1=%d, K2=%d, K3=%d) | "
@@ -722,8 +727,10 @@ def or_opt_improve(
     """Or-opt yerel arama (1 ve 2 düğümlük blok taşıma) ile toplam rota mesafesini daha da kısaltır."""
     best = list(route)
     n = len(best)
-    if n < 4:
+    if n < 4 or n > 250:
         return best
+    if n > 100:
+        max_iterations = min(max_iterations, 25)
 
     best_dist = tour_distance(best, dist_matrix, return_to_depot=return_to_depot)
     improved = True
@@ -771,6 +778,7 @@ def plan_global_optimized_route(
     medium_threshold: float = 0.45,
     include_medium: bool = False,
     include_low: bool = False,
+    save_plot: bool = True,
 ) -> Dict:
     """Tüm seçili düğümler üzerinde ağırlık ve mesafe bazlı global en kısa rotayı hesaplar.
 
@@ -921,6 +929,7 @@ def run_route_planning(
     medium_threshold: float = 0.45,
     include_medium: bool = False,
     include_low: bool = False,
+    save_plot: bool = True,
 ) -> Dict:
     """`risk_scores.csv` dosyasını okuyarak katmanlı kurtarma rotasını üretir."""
     if not risk_csv.exists():

@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -27,6 +28,7 @@ MODELS_DIR = PROJECT_ROOT / "models"
 PROCESSED_DIR = DATA_DIR / "processed"
 CROPPED_DIR = PROCESSED_DIR / "cropped"
 OUTPUTS_DIR = DATA_DIR / "outputs"
+LIVE_PREVIEW_ROOT = Path(tempfile.gettempdir()) / "afet_hasar_rota_preview"
 
 # Bilinen deprem bölgeleri için gerçek coğrafi merkez koordinatları (enlem, boylam)
 # xBD piksel koordinatları (0..1024) gerçek saha ölçeğine (~1.2 km x 1.2 km) projekte edilir.
@@ -1023,7 +1025,7 @@ def main() -> None:
         critical_density_threshold=critical_density_pct / 100.0,
     )
 
-    live_outputs_dir = OUTPUTS_DIR / "_live_preview"
+    live_outputs_dir = LIVE_PREVIEW_ROOT / "main"
     route_payload = mod_route.plan_rescue_route(
         risk_df=scored_df,
         outputs_dir=live_outputs_dir,
@@ -1037,6 +1039,7 @@ def main() -> None:
         medium_threshold=medium_threshold,
         include_medium=include_medium_in_route,
         include_low=include_low_in_route,
+        save_plot=True,
     )
 
     filtering_stats = read_json_if_exists(PROCESSED_DIR / "filtering_stats.json")
@@ -1101,7 +1104,7 @@ def main() -> None:
 
         region_route = mod_route.plan_rescue_route(
             risk_df=region_buildings_df,
-            outputs_dir=OUTPUTS_DIR / "_live_preview_map",
+            outputs_dir=LIVE_PREVIEW_ROOT / "region_map",
             start_x=float(start_x),
             start_y=float(start_y),
             coord_mode="euclidean",
@@ -1112,11 +1115,12 @@ def main() -> None:
             medium_threshold=medium_threshold,
             include_medium=include_medium_in_route,
             include_low=include_low_in_route,
+            save_plot=False,
         )
 
         global_opt_route = mod_route.plan_global_optimized_route(
             risk_df=region_buildings_df,
-            outputs_dir=OUTPUTS_DIR / "_live_preview_global_map",
+            outputs_dir=LIVE_PREVIEW_ROOT / "global_map",
             start_x=float(start_x),
             start_y=float(start_y),
             coord_mode="euclidean",
